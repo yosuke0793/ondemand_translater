@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 
 from lecture_poc import pipeline, tts
-from lecture_poc.__main__ import build_parser, ensure_python_dependencies
+from lecture_poc.__main__ import build_parser, ensure_python_dependencies, main
 from lecture_poc.srt_utils import extract_srt_entries
 
 
@@ -45,6 +45,12 @@ class ScratchTest(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_cli_passes_selected_tempo_to_pipeline(self) -> None:
+        with patch("lecture_poc.__main__.ensure_python_dependencies"), \
+                patch("lecture_poc.__main__.run_pipeline") as run:
+            self.assertEqual(main(["--input", "i", "--outdir", "o", "--tts-max-tempo", "3.5"]), 0)
+        self.assertEqual(run.call_args.args[0].tts_max_tempo, 3.5)
+
     def test_deepl_api_and_cli_are_removed(self) -> None:
         parser = build_parser()
         self.assertNotIn("--deepl-api-key", parser.format_help())
@@ -88,12 +94,14 @@ class SettingsTests(unittest.TestCase):
 
     def test_backend_defaults(self) -> None:
         config = pipeline.PipelineConfig(Path("input"), Path("output"))
+        self.assertEqual(config.tts_max_tempo, 2.0)
         self.assertEqual(config.tts_backend, "piper")
         self.assertEqual(tts.resolve_voice("piper", config.voice), "en_US-ljspeech-medium")
         self.assertEqual(tts.resolve_voice("azure"), "en-US-AriaNeural")
         args = build_parser().parse_args(["--input", "i", "--outdir", "o"])
         self.assertEqual(args.tts_backend, "piper")
         self.assertEqual(args.tts_volume, "+100%")
+        self.assertEqual(args.tts_max_tempo, 2.0)
         azure = build_parser().parse_args(
             ["--input", "i", "--outdir", "o", "--tts-backend", "azure"]
         )
@@ -384,6 +392,34 @@ SOURCE_SRT = (
 
 
 class TimingTests(unittest.TestCase):
+    def test_selectable_caps_and_cli_reject_invalid_values(self) -> None:
+        parser = build_parser()
+        for value in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0):
+            with self.subTest(value=value):
+                self.assertEqual(parser.parse_args(
+                    ["--input", "i", "--outdir", "o", "--tts-max-tempo", str(value)]
+                ).tts_max_tempo, value)
+        for value in ("0.5", "1.1", "5.5", "nan", "inf"):
+            with self.subTest(value=value), self.assertRaises(SystemExit), patch("sys.stderr", new_callable=io.StringIO):
+                parser.parse_args(["--input", "i", "--outdir", "o", "--tts-max-tempo", value])
+        for value in (0.5, 1.1, 5.5, float("nan"), True):
+            with self.subTest(value=value), self.assertRaises(tts.TTSError):
+                tts.validate_max_tempo(value)
+
+    def test_selected_cap_limits_ffmpeg_filter_including_five(self) -> None:
+        for cap in (1.5, 2.0, 3.5, 5.0):
+            with self.subTest(cap=cap), patch.object(pipeline, "run_command") as run, patch.object(
+                pipeline, "get_media_duration_seconds", return_value=2.0,
+            ):
+                duration, tempo = pipeline.fit_tts_segment(
+                    Path("original.wav"), Path("fitted.wav"), 10.0, 1.0, 1, cap,
+                )
+                self.assertEqual((duration, tempo), (2.0, cap))
+                command = run.call_args.args[0]
+                factors = [float(item.split("=")[1]) for item in command[command.index("-af") + 1].split(",")]
+                self.assertAlmostEqual(math.prod(factors), cap)
+                self.assertTrue(all(factor <= 2.0 for factor in factors))
+
     def test_no_overlap_keeps_original_starts_and_uses_per_occurrence_lengths(self) -> None:
         entries = extract_srt_entries(SOURCE_SRT)
         starts = pipeline.build_tts_start_times(entries, "no-overlap")
@@ -446,7 +482,7 @@ class TimingTests(unittest.TestCase):
         with patch.object(pipeline, "run_command") as run, patch.object(
             pipeline, "get_media_duration_seconds", return_value=1.6,
         ):
-            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 4.0, 1.0, 7)
+            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 4.0, 1.0, 7, 2.5)
         self.assertEqual(result, (1.6, 2.5))
         self.assertIn("atempo=2.000000000000,atempo=1.250000000000", run.call_args.args[0])
 
@@ -460,7 +496,7 @@ class TimingTests(unittest.TestCase):
         with patch.object(pipeline, "run_command") as run, patch.object(
             pipeline, "get_media_duration_seconds", return_value=1.0,
         ):
-            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 2.5, 1.0, 1)
+            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 2.5, 1.0, 1, 2.5)
         self.assertEqual(result, (1.0, 2.5))
         self.assertIn("atempo=2.000000000000,atempo=1.250000000000", run.call_args.args[0])
 
@@ -469,7 +505,7 @@ class TimingTests(unittest.TestCase):
         with patch.object(pipeline, "run_command") as run, patch.object(
             pipeline, "get_media_duration_seconds", side_effect=[1.01, 0.999],
         ):
-            duration, tempo = pipeline.fit_tts_segment(source, target, 1.25, 1.0, 1)
+            duration, tempo = pipeline.fit_tts_segment(source, target, 1.25, 1.0, 1, 2.5)
         self.assertEqual(duration, 0.999)
         self.assertGreater(tempo, 1.25)
         self.assertLessEqual(tempo, 2.5)
@@ -482,7 +518,7 @@ class TimingTests(unittest.TestCase):
         with patch.object(pipeline, "run_command") as run, patch.object(
             pipeline, "get_media_duration_seconds", return_value=1.1,
         ):
-            duration, tempo = pipeline.fit_tts_segment(source, target, 1.25, 1.0, 1)
+            duration, tempo = pipeline.fit_tts_segment(source, target, 1.25, 1.0, 1, 2.5)
         self.assertGreater(run.call_count, 3)
         self.assertLessEqual(run.call_count, 15)
         self.assertEqual((duration, tempo), (1.1, 2.5))
@@ -512,7 +548,7 @@ class TimingTests(unittest.TestCase):
             pipeline, "get_media_duration_seconds", return_value=1.000001,
         ):
             duration, tempo = pipeline.fit_tts_segment(
-                Path("original.wav"), Path("fitted.wav"), 1.000001, 1.0, 1,
+                Path("original.wav"), Path("fitted.wav"), 1.000001, 1.0, 1, 2.5,
             )
         self.assertLessEqual(run.call_count, 15)
         self.assertEqual((duration, tempo), (1.000001, 2.5))
@@ -533,6 +569,32 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_one_x_copies_original_audio_without_ffmpeg(self) -> None:
+        source, target = self.directory / "source.wav", self.directory / "fitted.wav"
+        source.write_bytes(b"unchanged audio")
+        with patch.object(pipeline, "run_command") as ffmpeg:
+            self.assertEqual(pipeline.fit_tts_segment(source, target, 4.0, 1.0, 1, 1.0), (4.0, 1.0))
+        ffmpeg.assert_not_called()
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
+    def test_max_tempo_change_invalidates_audio_cache(self) -> None:
+        english, japanese, video, audio, metadata = (
+            self.directory / name for name in ("en.srt", "jp.srt", "input.mp4", "en.mp3", "meta.json")
+        )
+        english.write_text(SOURCE_SRT, encoding="utf-8")
+        japanese.write_text(SOURCE_SRT, encoding="utf-8")
+        video.touch()
+        audio.touch()
+        def metadata_for(cap):
+            return pipeline.build_en_mp3_metadata(
+                english, japanese, video, "piper", "voice", "+0%", "no-overlap", "tts-aligned",
+                tts_max_tempo=cap,
+            )
+        pipeline.write_en_mp3_metadata(metadata, metadata_for(2.0))
+        with patch.object(pipeline, "get_media_duration_seconds", return_value=4.0):
+            self.assertFalse(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
+            self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(5.0), video, False))
+
     def test_shortening_model_change_invalidates_audio_cache(self) -> None:
         english, japanese, video, audio, metadata = (
             self.directory / name for name in ("en.srt", "jp.srt", "input.mp4", "en.mp3", "meta.json")
@@ -582,7 +644,8 @@ class PipelineTimingTests(ScratchTest):
             target.write_bytes(b"audio")
 
         shortener = Mock(return_value="A short sentence.")
-        def fit(source_path, target_path, duration, available, index):
+        def fit(source_path, target_path, duration, available, index, max_tempo):
+            self.assertEqual(max_tempo, 5.0)
             return (0.8, 2.5) if "short_" in source_path.name else (1.6, 2.5)
 
         with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
@@ -591,7 +654,7 @@ class PipelineTimingTests(ScratchTest):
                 patch.object(pipeline, "sleep"):
             pipeline.generate_tts_mp3_from_segments(
                 source, video, output, 1, "no-overlap", "original", aligned, synthesize,
-                jp_reference_srt=japanese, shorten_narration=shortener,
+                jp_reference_srt=japanese, shorten_narration=shortener, tts_max_tempo=5.0,
             )
         shortener.assert_called_once_with("長い文です。", "This is a longer original sentence.", 1)
         self.assertIn("A short sentence.", synthesized)
@@ -696,13 +759,14 @@ class PipelineTimingTests(ScratchTest):
 
         stages["generate_en_mp3"].side_effect = generate_audio
         config = pipeline.PipelineConfig(
-            video, self.directory, burn_subs=True, subs_sync_mode="original",
+            video, self.directory, burn_subs=True, subs_sync_mode="original", tts_max_tempo=3.5,
         )
         with patch.multiple(pipeline, **stages), patch.object(
             pipeline, "ensure_ffmpeg",
         ), patch.object(pipeline, "PIPELINE_LOG_PATH", None):
             pipeline.run_pipeline(config)
         self.assertEqual(stages["burn_subtitles"].call_args.args[1], aligned)
+        self.assertEqual(stages["generate_en_mp3"].call_args.args[-1], 3.5)
 
     def test_trailing_audio_extends_mixer_duration_and_aligned_subtitle(self) -> None:
         source = self.directory / "last.srt"

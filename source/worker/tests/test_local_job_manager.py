@@ -155,6 +155,10 @@ class LocalJobManagerTests(unittest.TestCase):
     def test_command_selects_piper_or_azure_and_rejects_removed_backends(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             manager = LocalJobManager(Path(temporary_dir))
+            for value in (None, "1.0", "3.5", "5.0"):
+                options = {} if value is None else {"tts_max_tempo": value}
+                command = manager._default_command({"options": options}, Path(temporary_dir))
+                self.assertEqual(command[command.index("--tts-max-tempo") + 1], value or "2.0")
             for backend, voice in (("piper", "en_US-ljspeech-medium"), ("azure", "en-US-AriaNeural")):
                 command = manager._default_command({"options": {"tts_backend": backend}}, Path(temporary_dir))
                 self.assertEqual(command[command.index("--tts-backend") + 1], backend)

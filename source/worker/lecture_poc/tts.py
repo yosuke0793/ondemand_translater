@@ -16,10 +16,18 @@ from credential_store import validate_speech_region
 PIPER_DEFAULT_VOICE = "en_US-ljspeech-medium"
 PIPER_VOICES = (PIPER_DEFAULT_VOICE, "en_US-john-medium")
 AZURE_DEFAULT_VOICE = "en-US-AriaNeural"
+TTS_MAX_TEMPO_CHOICES = tuple(value / 2 for value in range(2, 11))
+DEFAULT_TTS_MAX_TEMPO = 2.0
 
 
 class TTSError(RuntimeError):
     pass
+
+
+def validate_max_tempo(value: float) -> float:
+    if isinstance(value, bool) or value not in TTS_MAX_TEMPO_CHOICES:
+        raise TTSError("読み上げ速度の上限は1.0〜5.0の0.5刻みで指定してください。")
+    return float(value)
 
 
 def validate_azure_region(region: str) -> str:

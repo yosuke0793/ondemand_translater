@@ -34,7 +34,7 @@ from .srt_utils import (
     translate_srt_text_lines,
 )
 from .video_text_overlay import detect_video_text_regions, overlay_translated_regions
-from .tts import TTSError, create_backend, validate_tts_settings, volume_gain
+from .tts import DEFAULT_TTS_MAX_TEMPO, TTSError, create_backend, validate_max_tempo, validate_tts_settings, volume_gain
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,7 @@ class PipelineConfig:
     transcription_preset: str = "balanced"
     voice: str | None = None
     tts_volume: str = "+100%"
+    tts_max_tempo: float = DEFAULT_TTS_MAX_TEMPO
     chunk_seconds: float = 600.0
     chunk_overlap_seconds: float = 1.5
     transcription_workers: int = 1
@@ -129,7 +130,6 @@ GEMINI_BATCH_MAX_TEXTS_DEFAULT = 120
 GEMINI_BATCH_MAX_CHARS_DEFAULT = 48_000
 GEMINI_ONE_SHOT_MAX_TEXTS_DEFAULT = 100
 TTS_MIX_BATCH_SIZE = 32
-TTS_MAX_TEMPO = 2.5
 
 
 def read_positive_int_env(name: str, default: int) -> int:
@@ -222,6 +222,7 @@ def run_pipeline(config: PipelineConfig) -> None:
         raise PipelineStepError("translate_jp_srt", "翻訳はGeminiまたはArgosを選択してください。")
     try:
         validate_tts_settings(config.tts_backend, config.voice, config.tts_volume)
+        validate_max_tempo(config.tts_max_tempo)
     except TTSError as exc:
         raise PipelineStepError("generate_en_mp3", str(exc)) from None
     if not config.input_video.exists():
@@ -301,6 +302,7 @@ def run_pipeline(config: PipelineConfig) -> None:
         config.translation_backend,
         config.gemini_api_key,
         config.gemini_model,
+        config.tts_max_tempo,
     )
 
     subtitle_for_video = en_srt
@@ -447,6 +449,7 @@ def build_en_mp3_metadata(
     translation_backend: str = "argos",
     gemini_model: str = "",
     shortening_enabled: bool = False,
+    tts_max_tempo: float = DEFAULT_TTS_MAX_TEMPO,
 ) -> dict[str, str]:
     en_srt_text = en_srt.read_text(encoding="utf-8")
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
@@ -456,7 +459,7 @@ def build_en_mp3_metadata(
         "shortening_backend": translation_backend,
         "shortening_model": gemini_model if shortening_enabled else "",
         "shortening_enabled": str(shortening_enabled),
-        "tts_max_tempo": str(TTS_MAX_TEMPO),
+        "tts_max_tempo": str(tts_max_tempo),
         "tts_backend": tts_backend,
         "voice": voice,
         "tts_volume": tts_volume,
@@ -518,7 +521,9 @@ def generate_tts_mp3_from_segments(
     tts_volume: str = "+0%",
     jp_reference_srt: Path | None = None,
     shorten_narration=None,
+    tts_max_tempo: float = DEFAULT_TTS_MAX_TEMPO,
 ) -> None:
+    validate_max_tempo(tts_max_tempo)
     gain = volume_gain(tts_volume)
     ensure_display_output = shorten_narration is not None
     raw_entries = extract_srt_entries(en_srt.read_text(encoding="utf-8"))
@@ -662,7 +667,7 @@ def generate_tts_mp3_from_segments(
                     continue
                 fitted_path = segment_dir / f"segment_fitted_{index + 1:05d}.wav"
                 fitted_duration, tempo = fit_tts_segment(
-                    segment_paths[index], fitted_path, duration, available, entry.index,
+                    segment_paths[index], fitted_path, duration, available, entry.index, tts_max_tempo,
                 )
                 if fitted_duration > available and has_remaining_slot and shorten_narration is not None:
                     log_pipeline(
@@ -684,6 +689,7 @@ def generate_tts_mp3_from_segments(
                             if candidate_duration > available:
                                 candidate_duration, candidate_tempo = fit_tts_segment(
                                     candidate_path, candidate_fitted, candidate_duration, available, entry.index,
+                                    tts_max_tempo,
                                 )
                                 candidate_path = candidate_fitted
                         except (TTSError, PipelineStepError, OSError) as exc:
@@ -1212,7 +1218,9 @@ def build_tts_time_slots(
 
 def fit_tts_segment(
     source: Path, target: Path, duration: float, available: float, subtitle_index: int,
+    max_tempo: float = DEFAULT_TTS_MAX_TEMPO,
 ) -> tuple[float, float]:
+    validate_max_tempo(max_tempo)
     if not math.isfinite(available) or available <= 0:
         raise PipelineStepError(
             "generate_en_mp3", f"字幕 #{subtitle_index}: 音声の時間枠が不正です: {available}"
@@ -1220,9 +1228,17 @@ def fit_tts_segment(
     required_tempo = duration / available
     detail = (
         f"字幕 #{subtitle_index}: 音声長={duration:.3f}s、時間枠={available:.3f}s、"
-        f"必要倍率={required_tempo:.6f}、上限={TTS_MAX_TEMPO:.1f}倍。"
+        f"必要倍率={required_tempo:.6f}、上限={max_tempo:.1f}倍。"
     )
-    tempo = min(required_tempo, TTS_MAX_TEMPO)
+    if max_tempo == 1.0:
+        shutil.copyfile(source, target)
+        log_pipeline(
+            f"INFO  tts_shift_required subtitle={subtitle_index}, "
+            f"duration={duration:.6f}s, slot={available:.6f}s, "
+            f"required_tempo={required_tempo:.6f}, tempo=1.000000"
+        )
+        return duration, 1.0
+    tempo = min(required_tempo, max_tempo)
     minimum_step = 0.001
     while True:
         try:
@@ -1251,7 +1267,7 @@ def fit_tts_segment(
             f"INFO  tts_fit_overrun subtitle={subtitle_index}, tempo={tempo:.6f}, "
             f"measured={fitted_duration:.6f}s, slot={available:.6f}s"
         )
-        if tempo >= TTS_MAX_TEMPO:
+        if tempo >= max_tempo:
             log_pipeline(
                 f"INFO  tts_shift_required subtitle={subtitle_index}, "
                 f"duration={fitted_duration:.6f}s, slot={available:.6f}s, "
@@ -1259,7 +1275,7 @@ def fit_tts_segment(
             )
             return fitted_duration, tempo
         # atempo alignment can plateau or regress; grow the step until a fit or the cap is tested.
-        tempo = min(TTS_MAX_TEMPO, max(tempo * fitted_duration / available, tempo + minimum_step))
+        tempo = min(max_tempo, max(tempo * fitted_duration / available, tempo + minimum_step))
         minimum_step *= 2
 
 
@@ -2170,9 +2186,11 @@ def generate_en_mp3(
     translation_backend: str = "argos",
     gemini_api_key: str | None = None,
     gemini_model: str = DEFAULT_GEMINI_MODEL,
+    tts_max_tempo: float = DEFAULT_TTS_MAX_TEMPO,
 ) -> bool:
     try:
         voice = validate_tts_settings(tts_backend, voice, tts_volume)
+        tts_max_tempo = validate_max_tempo(tts_max_tempo)
     except TTSError as exc:
         raise PipelineStepError("generate_en_mp3", str(exc)) from None
     if tts_timing_mode not in {"strict", "no-overlap"}:
@@ -2199,6 +2217,7 @@ def generate_en_mp3(
         translation_backend,
         gemini_model,
         shortening_enabled,
+        tts_max_tempo,
     )
     missing_display = shortening_enabled and aligned_srt_output is not None and not aligned_srt_output.exists()
     if not should_regenerate_en_mp3(en_mp3, metadata_path, expected_metadata, input_video, force or missing_display):
@@ -2224,6 +2243,7 @@ def generate_en_mp3(
             tts_volume,
             jp_reference_srt,
             GeminiNarrationShortener(api_key, gemini_model) if shortening_enabled and api_key else None,
+            tts_max_tempo,
         )
     except TTSError as exc:
         raise PipelineStepError("generate_en_mp3", str(exc)) from None

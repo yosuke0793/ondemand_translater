@@ -9,7 +9,7 @@ from pathlib import Path
 from .gemini import DEFAULT_GEMINI_MODEL
 from .pipeline import PipelineConfig, PipelineStepError, run_pipeline
 from .security import redact_secrets
-from .tts import TTSError, validate_tts_settings
+from .tts import DEFAULT_TTS_MAX_TEMPO, TTS_MAX_TEMPO_CHOICES, TTSError, validate_tts_settings
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,7 +51,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--tts-timing-mode",
         choices=("strict", "no-overlap"),
         default="no-overlap",
-        help="音声配置モード。no-overlap は最大2.5倍速で圧縮し、収まらない分は後続をシフト",
+        help="音声配置モード。no-overlap は速度上限まで圧縮し、収まらない分は後続をシフト",
+    )
+    parser.add_argument(
+        "--tts-max-tempo",
+        type=float,
+        choices=TTS_MAX_TEMPO_CHOICES,
+        default=DEFAULT_TTS_MAX_TEMPO,
+        help="読み上げ速度の上限（1.0〜5.0、0.5刻み。既定2.0）",
     )
     parser.add_argument(
         "--tts-backend",
@@ -265,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         transcription_preset=args.transcription_preset,
         voice=args.voice,
         tts_volume=args.tts_volume,
+        tts_max_tempo=args.tts_max_tempo,
         chunk_seconds=args.chunk_seconds,
         chunk_overlap_seconds=args.chunk_overlap_seconds,
         transcription_workers=args.transcription_workers,

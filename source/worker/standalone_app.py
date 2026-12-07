@@ -21,6 +21,7 @@ from app_runtime import app_version, bundle_self_test, configure_runtime, resour
 from credential_store import API_VARIABLES, CredentialError, CredentialStore, validate_speech_region
 from lecture_poc.gemini import DEFAULT_GEMINI_MODEL, request_translations
 from lecture_poc.security import redact_secrets
+from lecture_poc.tts import DEFAULT_TTS_MAX_TEMPO, TTS_MAX_TEMPO_CHOICES
 
 
 VOICE_OPTIONS = {
@@ -43,6 +44,7 @@ PIPER_VOICE_OPTIONS = {
     '米国英語・男性（John／ローカル）': "en_US-john-medium",
 }
 TTS_BACKENDS = {"Piper（ローカル・TTS外部送信なし）": "piper", "Azure AI Speech（公式API・従量課金）": "azure"}
+TTS_TEMPO_OPTIONS = tuple(f"{value:.1f}" for value in TTS_MAX_TEMPO_CHOICES)
 DEFAULT_GLOSSARY_PATH = resource_root() / "lecture_poc" / "prompts" / "engineering_terms.csv"
 CUSTOM_GLOSSARY_FILENAME = "engineering_terms_custom.csv"
 
@@ -74,6 +76,10 @@ def load_preferences(path: Path) -> dict[str, str]:
     except (OSError, json.JSONDecodeError):
         return {}
     return preferences if isinstance(preferences, dict) else {}
+
+
+def restored_tts_max_tempo(value: str | None) -> str:
+    return value if value in TTS_TEMPO_OPTIONS else f"{DEFAULT_TTS_MAX_TEMPO:.1f}"
 
 
 def save_preferences(path: Path, preferences: dict[str, str]) -> None:
@@ -150,6 +156,7 @@ class StandaloneApp:
             value=preferences.get("output_directory") or str(self.manager.data_dir / "outputs")
         )
         self.translation_backend = tk.StringVar(value="gemini")
+        self.tts_max_tempo = tk.StringVar(value=restored_tts_max_tempo(preferences.get("tts_max_tempo")))
         saved_backend = preferences.get("tts_backend", "piper")
         if saved_backend not in ("piper", "azure"):
             saved_backend = "piper"
@@ -174,6 +181,7 @@ class StandaloneApp:
         self.output_dir.trace_add("write", self._save_preferences)
         self.voice_choice.trace_add("write", self._save_preferences)
         self.tts_choice.trace_add("write", self._change_tts_backend)
+        self.tts_max_tempo.trace_add("write", self._save_preferences)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._refresh()
         self.root.after_idle(self._show_startup_api_keys)
@@ -291,6 +299,13 @@ class StandaloneApp:
             settings, textvariable=self.tts_choice, values=list(TTS_BACKENDS), state="readonly",
             width=42, style="App.TCombobox",
         ).grid(row=1, column=1, columnspan=3, sticky="ew", padx=4, pady=(8, 0))
+        ttk.Label(settings, text="速度上限（2.0推奨）", style="Panel.TLabel").grid(
+            row=1, column=4, sticky="w", pady=(8, 0)
+        )
+        ttk.Combobox(
+            settings, textvariable=self.tts_max_tempo, values=TTS_TEMPO_OPTIONS,
+            state="readonly", width=8, style="App.TCombobox",
+        ).grid(row=1, column=5, sticky="ew", padx=4, pady=(8, 0))
         actions = ttk.Frame(container, style="App.TFrame")
         actions.grid(row=6, column=0, columnspan=3, sticky="ew", pady=4)
         buttons = (
@@ -442,9 +457,13 @@ class StandaloneApp:
                 return
             glossary_terms = self.glossary_terms()
             self.save_custom_glossary()
+            tempo = self.tts_max_tempo.get()
+            if tempo not in TTS_TEMPO_OPTIONS:
+                raise ValueError("読み上げ速度の上限を選択してください。")
             options = {
                 "translation_backend": self.translation_backend.get(),
                 "tts_backend": tts_backend,
+                "tts_max_tempo": tempo,
                 "voice": self.selected_voice(),
                 "azure_speech_region": self.azure_speech_region.get(),
                 "transcription_preset": self.transcription_preset.get(),
@@ -871,6 +890,7 @@ class StandaloneApp:
             {
                 "output_directory": self.output_dir.get(),
                 "tts_backend": self.selected_tts_backend(),
+                "tts_max_tempo": self.tts_max_tempo.get(),
                 "voice": self.selected_voice(),
                 "azure_speech_region": self.azure_speech_region.get(),
                 "hide_api_keys_on_startup": "true" if self.hide_api_keys_on_startup.get() else "false",

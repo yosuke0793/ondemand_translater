@@ -336,6 +336,7 @@ class CredentialStoreTests(unittest.TestCase):
             app.selected_tts_backend.return_value = "piper"
             app.selected_voice.return_value = "en_US-ljspeech-medium"
             app.azure_speech_region.get.return_value = "japaneast"
+            app.tts_max_tempo.get.return_value = "2.0"
             app.hide_api_keys_on_startup.get.return_value = True
             StandaloneApp._save_preferences(app)
             self.assertEqual(load_preferences(app.preferences_path)["hide_api_keys_on_startup"], "true")
@@ -475,6 +476,7 @@ class CredentialStoreTests(unittest.TestCase):
                 app.selected_voice.side_effect = lambda: StandaloneApp.selected_voice(app)
                 app.output_dir.get.return_value = "/exports"
                 app.azure_speech_region.get.return_value = "japaneast"
+                app.tts_max_tempo.get.return_value = "3.5"
                 app.hide_api_keys_on_startup.get.return_value = True
                 with self.subTest(backend=backend, voice=voice), tempfile.TemporaryDirectory() as directory:
                     app.preferences_path = Path(directory) / "settings.json"
@@ -483,7 +485,17 @@ class CredentialStoreTests(unittest.TestCase):
                     saved = load_preferences(app.preferences_path)
                     self.assertEqual(saved["tts_backend"], backend)
                     self.assertEqual(saved["voice"], voice)
+                    self.assertEqual(saved["tts_max_tempo"], "3.5")
                     self.assertIn("女性" if voice in ("en_US-ljspeech-medium", "en-US-AriaNeural") else "男性", label)
+
+    def test_tempo_dropdown_choices_and_restored_preference(self) -> None:
+        from standalone_app import TTS_TEMPO_OPTIONS, restored_tts_max_tempo
+
+        self.assertEqual(TTS_TEMPO_OPTIONS, ("1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"))
+        for value in TTS_TEMPO_OPTIONS:
+            self.assertEqual(restored_tts_max_tempo(value), value)
+        for invalid in (None, "0.5", "2.1", "5.5", ""):
+            self.assertEqual(restored_tts_max_tempo(invalid), "2.0")
 
     def test_speech_region_is_nonsecret_setting_and_save_failure_restores_value(self) -> None:
         app = Mock()
@@ -595,6 +607,7 @@ class CredentialStoreTests(unittest.TestCase):
         app.video_path.get.return_value = "/input.mp4"
         app.output_dir.get.return_value = "/exports"
         app.transcription_preset.get.return_value = "balanced"
+        app.tts_max_tempo.get.return_value = "4.5"
         app.glossary_terms.return_value = []
         with patch("standalone_app.messagebox.askyesno", return_value=False):
             StandaloneApp.add_job(app)
@@ -604,6 +617,7 @@ class CredentialStoreTests(unittest.TestCase):
         app.credentials.speech_credentials.assert_called_with("azure", "japaneast")
         options = app.manager.register_job.call_args.args[2]
         self.assertEqual(options["tts_backend"], "azure")
+        self.assertEqual(options["tts_max_tempo"], "4.5")
         self.assertEqual(options["azure_speech_region"], "japaneast")
         self.assertNotIn("AZURE_SPEECH_KEY", options)
 
@@ -618,6 +632,7 @@ class CredentialStoreTests(unittest.TestCase):
         app.video_path.get.return_value = "/input.mp4"
         app.output_dir.get.return_value = "/exports"
         app.transcription_preset.get.return_value = "balanced"
+        app.tts_max_tempo.get.return_value = "2.0"
         app.glossary_terms.return_value = []
         with patch("standalone_app.messagebox.askyesno") as confirmation:
             StandaloneApp.add_job(app)
