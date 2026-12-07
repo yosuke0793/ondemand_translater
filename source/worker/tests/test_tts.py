@@ -444,11 +444,11 @@ class TimingTests(unittest.TestCase):
 
     def test_required_tempo_above_cap_is_capped_and_reported_for_shift(self) -> None:
         with patch.object(pipeline, "run_command") as run, patch.object(
-            pipeline, "get_media_duration_seconds", return_value=0.625,
+            pipeline, "get_media_duration_seconds", return_value=1.6,
         ):
-            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 10.0, 1.0, 7)
-        self.assertEqual(result, (0.625, 4.0))
-        self.assertIn("atempo=2.000000000000,atempo=2.000000000000", run.call_args.args[0])
+            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 4.0, 1.0, 7)
+        self.assertEqual(result, (1.6, 2.5))
+        self.assertIn("atempo=2.000000000000,atempo=1.250000000000", run.call_args.args[0])
 
     def test_atempo_filter_chains_factors_above_two(self) -> None:
         self.assertEqual(
@@ -460,9 +460,9 @@ class TimingTests(unittest.TestCase):
         with patch.object(pipeline, "run_command") as run, patch.object(
             pipeline, "get_media_duration_seconds", return_value=1.0,
         ):
-            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 4.0, 1.0, 1)
-        self.assertEqual(result, (1.0, 4.0))
-        self.assertIn("atempo=2.000000000000,atempo=2.000000000000", run.call_args.args[0])
+            result = pipeline.fit_tts_segment(Path("original.wav"), Path("fitted.wav"), 2.5, 1.0, 1)
+        self.assertEqual(result, (1.0, 2.5))
+        self.assertIn("atempo=2.000000000000,atempo=1.250000000000", run.call_args.args[0])
 
     def test_atempo_duration_correction_is_bounded_and_never_trims(self) -> None:
         source, target = Path("original.wav"), Path("fitted.wav")
@@ -472,7 +472,7 @@ class TimingTests(unittest.TestCase):
             duration, tempo = pipeline.fit_tts_segment(source, target, 1.25, 1.0, 1)
         self.assertEqual(duration, 0.999)
         self.assertGreater(tempo, 1.25)
-        self.assertLessEqual(tempo, 4.0)
+        self.assertLessEqual(tempo, 2.5)
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             command = call.args[0]
@@ -485,8 +485,8 @@ class TimingTests(unittest.TestCase):
             duration, tempo = pipeline.fit_tts_segment(source, target, 1.25, 1.0, 1)
         self.assertGreater(run.call_count, 3)
         self.assertLessEqual(run.call_count, 15)
-        self.assertEqual((duration, tempo), (1.1, 4.0))
-        self.assertIn("atempo=2.000000000000,atempo=2.000000000000", run.call_args.args[0])
+        self.assertEqual((duration, tempo), (1.1, 2.5))
+        self.assertIn("atempo=2.000000000000,atempo=1.250000000000", run.call_args.args[0])
         for call in run.call_args_list:
             filters = call.args[0][call.args[0].index("-af") + 1].split(",")
             self.assertTrue(all(float(item.split("=")[1]) <= 2.0 for item in filters))
@@ -515,8 +515,8 @@ class TimingTests(unittest.TestCase):
                 Path("original.wav"), Path("fitted.wav"), 1.000001, 1.0, 1,
             )
         self.assertLessEqual(run.call_count, 15)
-        self.assertEqual((duration, tempo), (1.000001, 4.0))
-        self.assertIn("atempo=2.000000000000,atempo=2.000000000000", run.call_args.args[0])
+        self.assertEqual((duration, tempo), (1.000001, 2.5))
+        self.assertIn("atempo=2.000000000000,atempo=1.250000000000", run.call_args.args[0])
 
     def test_invalid_compressed_duration_is_rejected(self) -> None:
         for duration in (0, float("nan"), float("inf")):
@@ -554,17 +554,17 @@ class PipelineTimingTests(ScratchTest):
             pipeline, "get_media_duration_seconds",
             side_effect=lambda path: 4.0 if path == video else 1.0,
         ), patch.object(
-            pipeline, "fit_tts_segment", return_value=(0.25, 4.0),
+            pipeline, "fit_tts_segment", return_value=(0.4, 2.5),
         ) as fit, patch.object(pipeline, "_run_tts_mix_layer", side_effect=capture_mix):
             pipeline.generate_tts_mp3_from_segments(
                 source, video, output, 1, "no-overlap", "original", aligned,
                 lambda text, target, text_file: backend.synthesize(text, target),
             )
         self.assertEqual(fit.call_count, 1)
-        self.assertEqual(mixes[0], ([0, 250, 1400], 4.0))
+        self.assertEqual(mixes[0], ([0, 400, 1400], 4.0))
         self.assertEqual(
             [entry.start_seconds for entry in extract_srt_entries(aligned.read_text(encoding="utf-8"))],
-            [0.0, 0.25, 1.4],
+            [0.0, 0.4, 1.4],
         )
         self.assertTrue(output.exists())
 
@@ -609,15 +609,15 @@ class PipelineTimingTests(ScratchTest):
         backend.synthesize.side_effect = lambda text, target: target.write_bytes(b"wav")
         with patch.object(pipeline, "get_media_duration_seconds",
                           side_effect=lambda path: 2.0 if path == video else 1.0), \
-                patch.object(pipeline, "fit_tts_segment", return_value=(0.25, 4.0)), \
+                patch.object(pipeline, "fit_tts_segment", return_value=(0.4, 2.5)), \
                 patch.object(pipeline, "_run_tts_mix_layer", side_effect=capture_mix):
             pipeline.generate_tts_mp3_from_segments(
                 source, video, output, 1, "no-overlap", "original", aligned,
                 lambda text, target, text_file: backend.synthesize(text, target),
             )
-        self.assertEqual(mix_durations, [2.05, 2.05])
+        self.assertEqual(mix_durations, [2.2, 2.2])
         entry = extract_srt_entries(aligned.read_text(encoding="utf-8"))[0]
-        self.assertEqual(entry.end_seconds, 2.05)
+        self.assertEqual(entry.end_seconds, 2.2)
 
     def test_regenerated_audio_refreshes_existing_videos(self) -> None:
         video = self.directory / "input.mp4"
@@ -667,7 +667,7 @@ class AudioIntegrationTests(ScratchTest):
         self.assertLessEqual(fitted_duration, 11.0)
         self.assertEqual(pipeline.get_media_duration_seconds(target), fitted_duration)
         self.assertGreaterEqual(tempo, duration / 11.0)
-        self.assertLessEqual(tempo, 4.0)
+        self.assertLessEqual(tempo, 2.5)
 
     def test_shared_mixer_alignment_volume_workers_and_cache(self) -> None:
         source = self.directory / "en.srt"
