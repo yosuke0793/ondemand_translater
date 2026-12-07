@@ -49,8 +49,8 @@ def request_gemini(
     )
 
 
-def request_short_narration(
-    japanese: str, english: str, api_key: str, model: str, *, timeout: int = 60,
+def request_short_narrations(
+    items: list[dict], api_key: str, model: str, *, timeout: int = 60,
 ) -> requests.Response:
     import requests
 
@@ -58,9 +58,10 @@ def request_short_narration(
         "Shorten the English narration for a lecture video. Use the Japanese source for context. "
         "Preserve the essential meaning; do not invent facts, numbers, units, or technical terms. "
         "The full original English will be displayed separately, so omit details if necessary. "
-        "Return only JSON with the schema {\"narration\":\"...\"}. "
-        "The narration must be one short English sentence without parentheses or markup.\n"
-        + json.dumps({"japanese": japanese, "english": english}, ensure_ascii=False)
+        "Return only JSON with the schema {\"narrations\":[{\"id\":1,\"narration\":\"...\"}]}. "
+        "Return one item per input with its exact id. Each narration must be one short "
+        "English sentence without parentheses or markup.\n"
+        + json.dumps(items, ensure_ascii=False)
     )
     return requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -75,15 +76,27 @@ def request_short_narration(
     )
 
 
-def parse_short_narration(data: dict) -> str:
+def parse_short_narrations(data: dict, expected_ids: set[int]) -> dict[int, str]:
     try:
         payload = data["candidates"][0]["content"]["parts"][0]["text"]
-        narration = json.loads(payload)["narration"]
+        items = json.loads(payload)["narrations"]
     except (KeyError, IndexError, TypeError, ValueError):
         raise GeminiAlignmentError("Gemini short narration response is invalid") from None
-    if not isinstance(narration, str) or not narration.strip():
-        raise GeminiAlignmentError("Gemini short narration is empty")
-    return narration.strip()
+    if not isinstance(items, list):
+        raise GeminiAlignmentError("Gemini short narration response is invalid")
+    result: dict[int, str] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise GeminiAlignmentError("Gemini short narration item is invalid")
+        item_id, narration = item.get("id"), item.get("narration")
+        if type(item_id) is not int or item_id not in expected_ids or item_id in result:
+            raise GeminiAlignmentError("Gemini short narration ID is invalid")
+        if not isinstance(narration, str) or not narration.strip():
+            raise GeminiAlignmentError("Gemini short narration is empty")
+        result[item_id] = narration.strip()
+    if result.keys() != expected_ids:
+        raise GeminiAlignmentError("Gemini short narration items are missing")
+    return result
 
 
 def request_translations(

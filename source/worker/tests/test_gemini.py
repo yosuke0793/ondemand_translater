@@ -32,6 +32,11 @@ def translations(*items):
     return response(payload={"candidates": [{"content": {"parts": [{"text": text}]}}]})
 
 
+def narrations(*items):
+    text = json.dumps({"narrations": [{"id": index, "narration": value} for index, value in items]})
+    return response(payload={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+
 class GeminiTests(unittest.TestCase):
     def setUp(self):
         contexts = ExitStack()
@@ -48,26 +53,35 @@ class GeminiTests(unittest.TestCase):
         ]
 
     def test_shortening_uses_header_auth_and_rejects_bad_numbers(self):
-        def narration(text):
-            return response(payload={"candidates": [{"content": {"parts": [
-                {"text": json.dumps({"narration": text})}
-            ]}}]})
-
-        self.post.side_effect = [narration("The result is 12."), narration("The result is 99.")]
+        self.post.return_value = narrations((1, "The result is 12."), (2, "The result is 99."))
         shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        shortener.prefetch([(1, "結果は１２です", "The final result is 12 units."),
+                            (2, "結果は１２です", "The final result is 12 units.")])
         self.assertEqual(shortener("結果は１２です", "The final result is 12 units.", 1), "The result is 12.")
         self.assertIsNone(shortener("結果は１２です", "The final result is 12 units.", 2))
+        self.assertEqual(self.post.call_count, 1)
         self.assertIn("reason=number_mismatch", self.output.getvalue())
         self.assertEqual(self.post.call_args.kwargs["headers"], {"x-goog-api-key": FIXTURE_KEY})
         self.assertFalse(self.post.call_args.kwargs["allow_redirects"])
         self.assertNotIn(FIXTURE_KEY, self.output.getvalue())
 
-    def test_shortening_api_failure_disables_further_requests_and_does_not_log_key(self):
-        self.post.return_value = response(429)
+    def test_shortening_retries_429_using_retry_after_and_recovers(self):
+        self.post.side_effect = [response(429, retry_after="75"), narrations((1, "Short."), (2, "Next."))]
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        shortener.prefetch([(1, "原文", "Original English sentence."), (2, "次", "Next English sentence.")])
+        self.assertEqual(shortener("原文", "Original English sentence.", 1), "Short.")
+        self.assertEqual(shortener("次", "Next English sentence.", 2), "Next.")
+        self.assertEqual(self.post.call_count, 2)
+        self.sleep.assert_called_once_with(75)
+        self.assertIn("status=429", self.output.getvalue())
+
+    def test_shortening_repeated_429_is_bounded_and_does_not_log_key(self):
+        self.post.side_effect = [response(429), response(429), response(429)]
         shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
         self.assertIsNone(shortener("原文", "Original English sentence.", 1))
         self.assertIsNone(shortener("原文", "Original English sentence.", 2))
-        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(self.post.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(60.0), call(60.0)])
         self.assertIn("status=429", self.output.getvalue())
         self.assertIn("reason=api_disabled", self.output.getvalue())
         self.assertNotIn(FIXTURE_KEY, self.output.getvalue())
@@ -75,15 +89,60 @@ class GeminiTests(unittest.TestCase):
     def test_invalid_shortening_response_and_markup_are_rejected(self):
         self.post.side_effect = [
             response(payload={}),
-            response(payload={"candidates": [{"content": {"parts": [
-                {"text": json.dumps({"narration": "Hi (added)."})}
-            ]}}]}),
+            narrations((2, "Hi (added).")),
         ]
         shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
         self.assertIsNone(shortener("原文", "Original English sentence.", 1))
         self.assertIsNone(shortener("原文", "Original English sentence.", 2))
         self.assertIn("reason=invalid_response", self.output.getvalue())
         self.assertIn("reason=invalid_text", self.output.getvalue())
+
+    def test_batch_ids_must_match_and_do_not_mix_subtitles(self):
+        for invalid in (narrations((1, "Short."), (1, "Wrong.")),
+                        narrations((1, "Short.")), narrations((1, "Short."), (3, "Wrong."))):
+            with self.subTest():
+                self.post.return_value = invalid
+                shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+                shortener.prefetch([(1, "原文", "Original sentence."), (2, "次", "Another sentence.")])
+                self.assertIsNone(shortener("原文", "Original sentence.", 1))
+                self.assertIsNone(shortener("次", "Another sentence.", 2))
+        self.assertIn("reason=invalid_response", self.output.getvalue())
+
+    def test_batch_size_and_rate_spacing(self):
+        items = [(index, "原文", "Original English sentence.") for index in range(1, 23)]
+        self.post.side_effect = [
+            narrations(*[(index, "Short.") for index in range(1, 21)]),
+            narrations((21, "Short."), (22, "Short.")),
+        ]
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        with patch.object(pipeline, "perf_counter", return_value=100.0):
+            shortener.prefetch(items)
+            shortener.prefetch(items[1:])
+            self.assertEqual(self.post.call_count, 1)
+            shortener.prefetch(items[20:])
+        self.assertEqual(self.post.call_count, 2)
+        self.sleep.assert_called_once_with(12.0)
+        self.assertEqual(shortener("原文", "Original English sentence.", 22), "Short.")
+        prompt = self.post.call_args_list[0].kwargs["json"]["contents"][0]["parts"][0]["text"]
+        self.assertEqual(len(json.loads(prompt.split("\n")[-1])), 20)
+
+    def test_oversized_input_is_not_sent(self):
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        self.assertIsNone(shortener("原文", "x" * 16001, 1))
+        self.post.assert_not_called()
+        self.assertIn("reason=input_too_long", self.output.getvalue())
+
+    def test_excessive_retry_after_and_auth_error_stop_without_early_retry(self):
+        for error in (response(429, retry_after="3600"), response(403)):
+            with self.subTest(status=error.status_code):
+                self.post.reset_mock()
+                self.sleep.reset_mock()
+                self.post.return_value = error
+                shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+                self.assertIsNone(shortener("原文", "Original English sentence.", 1))
+                self.assertIsNone(shortener("原文", "Original English sentence.", 2))
+                self.assertEqual(self.post.call_count, 1)
+                self.sleep.assert_not_called()
 
     def test_shortening_rejects_changed_signed_and_decimal_numbers(self):
         english = "The temperature was minus 12.5 degrees."

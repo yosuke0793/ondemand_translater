@@ -569,6 +569,106 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_batch_shortening_drives_audio_and_display_for_multiple_subtitles(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:00,500\nFirst original sentence.\n\n"
+            "2\n00:00:01,000 --> 00:00:01,500\nSecond original sentence.\n",
+            encoding="utf-8",
+        )
+        japanese = self.directory / "jp.srt"
+        japanese.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        def duration(path):
+            if path == video:
+                return 2.0
+            return 0.8 if "segment_short_" in path.name else 3.0
+        def synthesize(text, path, text_file):
+            path.write_bytes(b"wav")
+        def mix(paths, path, length, **kwargs):
+            path.write_bytes(b"audio")
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"content": {"parts": [{"text": json.dumps({
+            "narrations": [{"id": 2, "narration": "Second."}, {"id": 1, "narration": "First."}]
+        })}]}}]}
+        shortener = pipeline.GeminiNarrationShortener("secret", "model")
+        with patch.object(pipeline, "request_short_narrations", return_value=response) as request, \
+                patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                patch.object(pipeline, "fit_tts_segment", return_value=(1.5, 2.0)), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                jp_reference_srt=japanese, shorten_narration=shortener,
+                prefetch_narration=shortener.prefetch,
+            )
+        request.assert_called_once()
+        self.assertEqual([item["id"] for item in request.call_args.args[0]], [1, 2])
+        self.assertEqual(
+            [entry.text for entry in extract_srt_entries(aligned.read_text(encoding="utf-8"))],
+            ["First. (First original sentence.)", "Second. (Second original sentence.)"],
+        )
+
+    def test_prefetch_groups_later_likely_overruns_before_fitting(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:00,500\nFirst original sentence.\n\n"
+            "2\n00:00:01,000 --> 00:00:01,500\nSecond original sentence.\n\n"
+            "3\n00:00:02,000 --> 00:00:02,500\nShort original.\n", encoding="utf-8"
+        )
+        japanese = self.directory / "jp.srt"
+        japanese.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        def duration(path):
+            if path == video:
+                return 4.0
+            return 3.0 if path.name in ("segment_unique_00001.wav", "segment_unique_00002.wav") else 0.3
+        def synthesize(text, path, text_file):
+            path.write_bytes(b"wav")
+        def mix(paths, path, length, **kwargs):
+            path.write_bytes(b"audio")
+        prefetch = Mock()
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                patch.object(pipeline, "fit_tts_segment", return_value=(1.5, 2.0)), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                jp_reference_srt=japanese, shorten_narration=Mock(return_value=None),
+                prefetch_narration=prefetch,
+            )
+        self.assertEqual([item[0] for item in prefetch.call_args_list[0].args[0]], [1, 2])
+
+    def test_prefetch_handles_new_overrun_caused_by_prior_shift(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:00,500\nFirst sentence.\n\n"
+            "2\n00:00:01,000 --> 00:00:01,500\nSecond sentence.\n", encoding="utf-8",
+        )
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        def duration(path):
+            if path == video:
+                return 2.0
+            return 3.0 if path.name == "segment_unique_00001.wav" else 1.5
+        def synthesize(text, path, text_file):
+            path.write_bytes(b"wav")
+        def mix(paths, path, length, **kwargs):
+            path.write_bytes(b"audio")
+        prefetch = Mock()
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                patch.object(pipeline, "fit_tts_segment", side_effect=[(1.5, 2.0), (0.75, 2.0)]), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                jp_reference_srt=source, shorten_narration=Mock(return_value=None),
+                prefetch_narration=prefetch,
+            )
+        self.assertEqual([[item[0] for item in call.args[0]] for call in prefetch.call_args_list], [[1], [2]])
+
     def test_one_x_copies_original_audio_without_ffmpeg(self) -> None:
         source, target = self.directory / "source.wav", self.directory / "fitted.wav"
         source.write_bytes(b"unchanged audio")

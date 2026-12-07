@@ -19,7 +19,7 @@ from time import perf_counter, sleep
 from .ffmpeg_filters import escape_filter_value
 from .gemini import (
     DEFAULT_GEMINI_MODEL, GeminiAlignmentError, gemini_api_key_auth,
-    parse_gemini_translations, parse_short_narration, request_gemini, request_short_narration,
+    parse_gemini_translations, parse_short_narrations, request_gemini, request_short_narrations,
 )
 from .jp_cleaner import clean_jp_srt
 from .security import redact_secrets
@@ -455,7 +455,7 @@ def build_en_mp3_metadata(
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
     input_stat = input_video.stat()
     return {
-        "tts_pipeline_version": "5",
+        "tts_pipeline_version": "6",
         "shortening_backend": translation_backend,
         "shortening_model": gemini_model if shortening_enabled else "",
         "shortening_enabled": str(shortening_enabled),
@@ -522,6 +522,7 @@ def generate_tts_mp3_from_segments(
     jp_reference_srt: Path | None = None,
     shorten_narration=None,
     tts_max_tempo: float = DEFAULT_TTS_MAX_TEMPO,
+    prefetch_narration=None,
 ) -> None:
     validate_max_tempo(tts_max_tempo)
     gain = volume_gain(tts_volume)
@@ -674,6 +675,20 @@ def generate_tts_mp3_from_segments(
                         f"INFO  tts_shortening_attempt subtitle={entry.index}, "
                         f"reason=overrun, slot={available:.6f}s, original_fitted={fitted_duration:.6f}s"
                     )
+                    if prefetch_narration is not None:
+                        future = [(entry.index, jp_entries[index].text, entry.text)]
+                        for next_index in range(index + 1, len(entries)):
+                            next_end = (
+                                start_times_ms[next_index + 1] if next_index + 1 < len(entries)
+                                else math.floor(video_duration * 1000.0)
+                            )
+                            slot = (next_end - start_times_ms[next_index]) / 1000.0
+                            if segment_durations[next_index] > slot * tts_max_tempo * 0.95:
+                                future.append((
+                                    entries[next_index].index, jp_entries[next_index].text,
+                                    entries[next_index].text,
+                                ))
+                        prefetch_narration(future)
                     candidate = shorten_narration(jp_entries[index].text, entry.text, entry.index)
                     if candidate is not None:
                         candidate_path = segment_dir / f"segment_short_{index + 1:05d}.wav"
@@ -1316,41 +1331,109 @@ class GeminiNarrationShortener:
         self.api_key = api_key
         self.model = model
         self.disabled = False
+        self.results: dict[int, str | None] = {}
+        self.last_request: float | None = None
 
-    def __call__(self, japanese: str, english: str, subtitle_index: int) -> str | None:
+    def prefetch(self, candidates: list[tuple[int, str, str]]) -> None:
+        if not candidates or candidates[0][0] in self.results:
+            return
+        if self.disabled:
+            return
+        batch: list[tuple[int, str, str]] = []
+        size = 0
+        for item in candidates:
+            if item[0] in self.results:
+                continue
+            item_size = len(item[1]) + len(item[2])
+            if item_size > 16000:
+                self.results[item[0]] = None
+                log_pipeline(f"WARN  tts_shortening_rejected subtitle={item[0]}, reason=input_too_long")
+                continue
+            if batch and (len(batch) >= 20 or size + item_size > 16000):
+                break
+            batch.append(item)
+            size += item_size
+        if not batch:
+            return
+        payload = [{"id": index, "japanese": japanese, "english": english}
+                   for index, japanese, english in batch]
+        for index, _, _ in batch:
+            self.results[index] = None
+        self._request_batch(batch, payload)
+
+    def _request_batch(self, batch: list[tuple[int, str, str]], payload: list[dict]) -> None:
         import requests
 
-        if self.disabled:
-            log_pipeline(f"INFO  tts_shortening_rejected subtitle={subtitle_index}, reason=api_disabled")
-            return None
-        response = None
-        try:
-            response = request_short_narration(japanese, english, self.api_key, self.model)
-            response.raise_for_status()
-            if not 200 <= response.status_code < 300:
-                raise requests.HTTPError("Unexpected Gemini HTTP status", response=response)
-            candidate = parse_short_narration(response.json())
-        except requests.RequestException as exc:
-            error_response = exc.response if exc.response is not None else response
-            status = error_response.status_code if error_response is not None else None
-            self.disabled = True
+        for attempt in range(1, 4):
+            if self.last_request is not None:
+                delay = max(0.0, 12.0 - (perf_counter() - self.last_request))
+                if delay > 0:
+                    log_pipeline(f"INFO  tts_shortening_rate_wait seconds={delay:.1f}")
+                    sleep(delay)
+            response = None
+            retry_delay = None
+            try:
+                self.last_request = perf_counter()
+                log_pipeline(f"INFO  tts_shortening_batch size={len(batch)}, attempt={attempt}")
+                response = request_short_narrations(payload, self.api_key, self.model)
+                response.raise_for_status()
+                if not 200 <= response.status_code < 300:
+                    raise requests.HTTPError("Unexpected Gemini HTTP status", response=response)
+                parsed = parse_short_narrations(response.json(), {item[0] for item in batch})
+            except requests.RequestException as exc:
+                error_response = exc.response if exc.response is not None else response
+                status = error_response.status_code if error_response is not None else None
+                retryable = status in GEMINI_RETRY_STATUSES if status is not None else isinstance(
+                    exc, (requests.Timeout, requests.ConnectionError)
+                )
+                if retryable and attempt < 3:
+                    retry_after = error_response.headers.get("Retry-After") if error_response is not None else None
+                    retry_delay = max(60.0 if status == 429 else 0.0, gemini_retry_delay(attempt, retry_after))
+                    if retry_delay > 120:
+                        retry_delay = None
+                log_pipeline(
+                    f"WARN  tts_shortening_batch_error status={status}, error={type(exc).__name__}, "
+                    f"attempt={attempt}, retry_wait={retry_delay if retry_delay is not None else 'none'}"
+                )
+                if retry_delay is None:
+                    self.disabled = True
+                    log_pipeline("WARN  tts_shortening disabled reason=api_error")
+                    return
+            except (GeminiAlignmentError, ValueError):
+                log_pipeline(f"WARN  tts_shortening_batch_rejected reason=invalid_response, size={len(batch)}")
+                return
+            else:
+                valid_count = 0
+                for index, japanese, english in batch:
+                    candidate = parsed[index]
+                    reason = valid_short_narration(candidate, japanese, english)
+                    if reason is None:
+                        self.results[index] = candidate
+                        valid_count += 1
+                    else:
+                        log_pipeline(f"WARN  tts_shortening_rejected subtitle={index}, reason={reason}")
+                log_pipeline(
+                    f"INFO  tts_shortening_batch_result size={len(batch)}, valid={valid_count}"
+                )
+                return
+            finally:
+                if response is not None:
+                    response.close()
+            if retry_delay is not None:
+                sleep(retry_delay)
+                if retry_delay >= 12:
+                    self.last_request = None
+
+    def __call__(self, japanese: str, english: str, subtitle_index: int) -> str | None:
+        if subtitle_index not in self.results:
+            self.prefetch([(subtitle_index, japanese, english)])
+        if subtitle_index not in self.results or self.results[subtitle_index] is None:
             log_pipeline(
-                f"WARN  tts_shortening_rejected subtitle={subtitle_index}, "
-                f"reason=api_error, status={status}, error={type(exc).__name__}; "
-                "shortening disabled for remaining subtitles"
+                f"INFO  tts_shortening_rejected subtitle={subtitle_index}, "
+                f"reason={'api_disabled' if self.disabled else 'no_valid_candidate'}"
             )
             return None
-        except (GeminiAlignmentError, ValueError):
-            log_pipeline(f"WARN  tts_shortening_rejected subtitle={subtitle_index}, reason=invalid_response")
-            return None
-        finally:
-            if response is not None:
-                response.close()
-        reason = valid_short_narration(candidate, japanese, english)
-        if reason is not None:
-            log_pipeline(f"WARN  tts_shortening_rejected subtitle={subtitle_index}, reason={reason}")
-            return None
-        return candidate
+        return self.results[subtitle_index]
 
 
 def build_aligned_srt_text(
@@ -2231,6 +2314,7 @@ def generate_en_mp3(
             del text_file
             backend.synthesize(text_value, target_path)
 
+        shortener = GeminiNarrationShortener(api_key, gemini_model) if shortening_enabled and api_key else None
         generate_tts_mp3_from_segments(
             en_srt,
             input_video,
@@ -2242,8 +2326,9 @@ def generate_en_mp3(
             synthesize_text_segment,
             tts_volume,
             jp_reference_srt,
-            GeminiNarrationShortener(api_key, gemini_model) if shortening_enabled and api_key else None,
+            shortener,
             tts_max_tempo,
+            shortener.prefetch if shortener is not None else None,
         )
     except TTSError as exc:
         raise PipelineStepError("generate_en_mp3", str(exc)) from None
