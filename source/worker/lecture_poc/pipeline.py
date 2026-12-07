@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import unicodedata
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,7 +19,7 @@ from time import perf_counter, sleep
 from .ffmpeg_filters import escape_filter_value
 from .gemini import (
     DEFAULT_GEMINI_MODEL, GeminiAlignmentError, gemini_api_key_auth,
-    parse_gemini_translations, request_gemini,
+    parse_gemini_translations, parse_short_narration, request_gemini, request_short_narration,
 )
 from .jp_cleaner import clean_jp_srt
 from .security import redact_secrets
@@ -272,8 +274,11 @@ def run_pipeline(config: PipelineConfig) -> None:
 
     generate_force = config.force
     if (
-        config.subs_sync_mode == "tts-aligned"
-        and config.tts_timing_mode == "no-overlap"
+        config.tts_timing_mode == "no-overlap"
+        and (config.subs_sync_mode == "tts-aligned" or (
+            config.translation_backend == "gemini"
+            and bool(config.gemini_api_key or os.getenv("GEMINI_API_KEY"))
+        ))
         and not en_aligned_srt.exists()
     ):
         generate_force = True
@@ -293,6 +298,9 @@ def run_pipeline(config: PipelineConfig) -> None:
         config.tts_backend,
         config.subs_sync_mode,
         en_aligned_srt,
+        config.translation_backend,
+        config.gemini_api_key,
+        config.gemini_model,
     )
 
     subtitle_for_video = en_srt
@@ -436,12 +444,18 @@ def build_en_mp3_metadata(
     tts_volume: str,
     tts_timing_mode: str,
     subs_sync_mode: str,
+    translation_backend: str = "argos",
+    gemini_model: str = "",
+    shortening_enabled: bool = False,
 ) -> dict[str, str]:
     en_srt_text = en_srt.read_text(encoding="utf-8")
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
     input_stat = input_video.stat()
     return {
-        "tts_pipeline_version": "4",
+        "tts_pipeline_version": "5",
+        "shortening_backend": translation_backend,
+        "shortening_model": gemini_model if shortening_enabled else "",
+        "shortening_enabled": str(shortening_enabled),
         "tts_max_tempo": str(TTS_MAX_TEMPO),
         "tts_backend": tts_backend,
         "voice": voice,
@@ -502,8 +516,11 @@ def generate_tts_mp3_from_segments(
     aligned_srt_output: Path | None,
     synthesize_text_segment,
     tts_volume: str = "+0%",
+    jp_reference_srt: Path | None = None,
+    shorten_narration=None,
 ) -> None:
     gain = volume_gain(tts_volume)
+    ensure_display_output = shorten_narration is not None
     raw_entries = extract_srt_entries(en_srt.read_text(encoding="utf-8"))
     entries = [entry for entry in raw_entries if entry.text.strip()]
     video_duration = get_media_duration_seconds(input_video)
@@ -515,7 +532,7 @@ def generate_tts_mp3_from_segments(
     if not entries:
         generate_silence_mp3(en_mp3, video_duration)
         if no_overlap and aligned_srt_output is not None:
-            if subs_sync_mode == "tts-aligned":
+            if subs_sync_mode == "tts-aligned" or ensure_display_output:
                 aligned_srt_output.write_text(en_srt.read_text(encoding="utf-8"), encoding="utf-8")
             else:
                 aligned_srt_output.unlink(missing_ok=True)
@@ -591,6 +608,23 @@ def generate_tts_mp3_from_segments(
         segment_paths = [segment_path_by_text[entry.text.strip()] for entry in entries]
         segment_durations = [segment_duration_by_text[entry.text.strip()] for entry in entries]
         scheduled_start_times_ms = list(start_times_ms)
+        display_texts = [entry.text for entry in entries]
+        shortened_count = 0
+        jp_entries = extract_srt_entries(jp_reference_srt.read_text(encoding="utf-8")) if (
+            no_overlap and shorten_narration is not None and jp_reference_srt is not None
+        ) else []
+        references_match = (
+            len(jp_entries) == len(entries)
+            and len({entry.index for entry in entries}) == len(entries)
+            and all(
+                jp.index == en.index and jp.start_seconds == en.start_seconds
+                and jp.end_seconds == en.end_seconds
+                for jp, en in zip(jp_entries, entries)
+            )
+        )
+        if shorten_narration is not None and not references_match:
+            log_pipeline("WARN  tts_shortening disabled reason=subtitle_alignment_mismatch")
+            shorten_narration = None
         if no_overlap:
             compressed_count = 0
             max_tempo = 1.0
@@ -617,6 +651,7 @@ def generate_tts_mp3_from_segments(
                     else math.floor(video_duration * 1000.0)
                 )
                 available = max(0.0, (next_original_start - actual_start) / 1000.0)
+                has_remaining_slot = available > 0
                 if available <= 0:
                     available = max(0.0, (next_original_start - original_start) / 1000.0)
                 if duration <= available:
@@ -629,6 +664,50 @@ def generate_tts_mp3_from_segments(
                 fitted_duration, tempo = fit_tts_segment(
                     segment_paths[index], fitted_path, duration, available, entry.index,
                 )
+                if fitted_duration > available and has_remaining_slot and shorten_narration is not None:
+                    log_pipeline(
+                        f"INFO  tts_shortening_attempt subtitle={entry.index}, "
+                        f"reason=overrun, slot={available:.6f}s, original_fitted={fitted_duration:.6f}s"
+                    )
+                    candidate = shorten_narration(jp_entries[index].text, entry.text, entry.index)
+                    if candidate is not None:
+                        candidate_path = segment_dir / f"segment_short_{index + 1:05d}.wav"
+                        candidate_fitted = segment_dir / f"segment_short_fitted_{index + 1:05d}.wav"
+                        candidate_text_file = segment_dir / f"segment_short_{index + 1:05d}.txt"
+                        try:
+                            candidate_text_file.write_text(candidate + "\n", encoding="utf-8")
+                            synthesize_text_segment(candidate, candidate_path, candidate_text_file)
+                            candidate_duration = get_media_duration_seconds(candidate_path)
+                            if not math.isfinite(candidate_duration) or candidate_duration <= 0:
+                                raise PipelineStepError("generate_en_mp3", "invalid short narration duration")
+                            candidate_tempo = 1.0
+                            if candidate_duration > available:
+                                candidate_duration, candidate_tempo = fit_tts_segment(
+                                    candidate_path, candidate_fitted, candidate_duration, available, entry.index,
+                                )
+                                candidate_path = candidate_fitted
+                        except (TTSError, PipelineStepError, OSError) as exc:
+                            log_pipeline(
+                                f"WARN  tts_shortening_rejected subtitle={entry.index}, "
+                                f"reason=synthesis_or_fit_failed, error={type(exc).__name__}"
+                            )
+                        else:
+                            if candidate_duration <= available:
+                                fitted_path, fitted_duration, tempo = (
+                                    candidate_path, candidate_duration, candidate_tempo
+                                )
+                                display_texts[index] = f"{candidate}\n({entry.text})"
+                                shortened_count += 1
+                                log_pipeline(
+                                    f"INFO  tts_shortening_accepted subtitle={entry.index}, "
+                                    f"duration={candidate_duration:.6f}s, tempo={candidate_tempo:.6f}"
+                                )
+                            else:
+                                log_pipeline(
+                                    f"INFO  tts_shortening_rejected subtitle={entry.index}, "
+                                    f"reason=still_overrun, duration={candidate_duration:.6f}s, "
+                                    f"slot={available:.6f}s"
+                                )
                 segment_paths[index] = fitted_path
                 segment_durations[index] = fitted_duration
                 compressed_count += 1
@@ -638,7 +717,7 @@ def generate_tts_mp3_from_segments(
             log_pipeline(
                 f"INFO  tts_timing mode=no-overlap, compressed={compressed_count}, "
                 f"max_tempo={max_tempo:.6f}, max_shift={max_shift:.3f}s, "
-                f"audio_duration={audio_duration:.3f}s"
+                f"audio_duration={audio_duration:.3f}s, shortened={shortened_count}"
             )
         else:
             audio_duration = video_duration
@@ -646,12 +725,16 @@ def generate_tts_mp3_from_segments(
         aligned_srt_text = None
         if no_overlap and aligned_srt_output is not None and (
             subs_sync_mode == "tts-aligned" or max_shift > 0 or audio_duration > video_duration
+            or ensure_display_output
         ):
+            use_original_times = subs_sync_mode == "original" and max_shift == 0 and audio_duration <= video_duration
             aligned_srt_text = build_aligned_srt_text(
                 en_srt.read_text(encoding="utf-8"),
                 entries,
                 scheduled_start_times_ms,
                 segment_durations,
+                display_texts=display_texts,
+                preserve_timecodes=use_original_times,
             )
         segment_files = list(zip(scheduled_start_times_ms, segment_paths))
 
@@ -1190,13 +1273,82 @@ def build_atempo_filter(tempo: float) -> str:
     return ",".join(f"atempo={factor:.12f}" for factor in factors)
 
 
+def narration_numbers(text: str) -> Counter[str]:
+    normalized = unicodedata.normalize("NFKC", text).replace("−", "-")
+    return Counter(
+        match.group().replace(",", "").lstrip("+")
+        for match in re.finditer(r"[+-]?\d+(?:,\d{3})*(?:\.\d+)?", normalized)
+    )
+
+
+def valid_short_narration(candidate: str, japanese: str, english: str) -> str | None:
+    if (
+        len(candidate) >= len(english)
+        or any(ord(char) < 32 or ord(char) == 127 for char in candidate)
+        or any(char in candidate for char in "()（）<>")
+        or "-->" in candidate
+    ):
+        return "invalid_text"
+    source_numbers = narration_numbers(english) | narration_numbers(japanese)
+    if narration_numbers(candidate) - source_numbers:
+        return "number_mismatch"
+    return None
+
+
+class GeminiNarrationShortener:
+    def __init__(self, api_key: str, model: str):
+        self.api_key = api_key
+        self.model = model
+        self.disabled = False
+
+    def __call__(self, japanese: str, english: str, subtitle_index: int) -> str | None:
+        import requests
+
+        if self.disabled:
+            log_pipeline(f"INFO  tts_shortening_rejected subtitle={subtitle_index}, reason=api_disabled")
+            return None
+        response = None
+        try:
+            response = request_short_narration(japanese, english, self.api_key, self.model)
+            response.raise_for_status()
+            if not 200 <= response.status_code < 300:
+                raise requests.HTTPError("Unexpected Gemini HTTP status", response=response)
+            candidate = parse_short_narration(response.json())
+        except requests.RequestException as exc:
+            error_response = exc.response if exc.response is not None else response
+            status = error_response.status_code if error_response is not None else None
+            self.disabled = True
+            log_pipeline(
+                f"WARN  tts_shortening_rejected subtitle={subtitle_index}, "
+                f"reason=api_error, status={status}, error={type(exc).__name__}; "
+                "shortening disabled for remaining subtitles"
+            )
+            return None
+        except (GeminiAlignmentError, ValueError):
+            log_pipeline(f"WARN  tts_shortening_rejected subtitle={subtitle_index}, reason=invalid_response")
+            return None
+        finally:
+            if response is not None:
+                response.close()
+        reason = valid_short_narration(candidate, japanese, english)
+        if reason is not None:
+            log_pipeline(f"WARN  tts_shortening_rejected subtitle={subtitle_index}, reason={reason}")
+            return None
+        return candidate
+
+
 def build_aligned_srt_text(
     source_srt_text: str,
     entries: list[SRTEntry],
     start_times_ms: list[int],
     segment_durations: list[float],
+    *,
+    display_texts: list[str] | None = None,
+    preserve_timecodes: bool = False,
 ) -> str:
-    if not (len(entries) == len(start_times_ms) == len(segment_durations)):
+    if not (len(entries) == len(start_times_ms) == len(segment_durations)) or (
+        display_texts is not None and len(display_texts) != len(entries)
+    ):
         raise PipelineStepError(
             "generate_en_mp3",
             "aligned subtitle generation failed: entries/start_times/durations length mismatch",
@@ -1224,8 +1376,15 @@ def build_aligned_srt_text(
             next_start = start_times_ms[entry_index + 1] / 1000.0
             end_seconds = min(end_seconds, next_start)
 
-        aligned_timecode = f"{format_timestamp(start_seconds)} --> {format_timestamp(end_seconds)}"
-        rendered_blocks.append(render_srt_block(SRTBlock(block.index, aligned_timecode, block.text_lines)))
+        aligned_timecode = (
+            block.timecode if preserve_timecodes
+            else f"{format_timestamp(start_seconds)} --> {format_timestamp(end_seconds)}"
+        )
+        if display_texts is None or display_texts[entry_index] == entries[entry_index].text:
+            text_lines = block.text_lines
+        else:
+            text_lines = display_texts[entry_index].splitlines()
+        rendered_blocks.append(render_srt_block(SRTBlock(block.index, aligned_timecode, text_lines)))
         entry_index += 1
 
     if entry_index != len(entries):
@@ -2008,6 +2167,9 @@ def generate_en_mp3(
     tts_backend: str,
     subs_sync_mode: str,
     aligned_srt_output: Path | None,
+    translation_backend: str = "argos",
+    gemini_api_key: str | None = None,
+    gemini_model: str = DEFAULT_GEMINI_MODEL,
 ) -> bool:
     try:
         voice = validate_tts_settings(tts_backend, voice, tts_volume)
@@ -2017,6 +2179,13 @@ def generate_en_mp3(
         raise PipelineStepError("generate_en_mp3", "Unknown TTS timing mode.")
     if subs_sync_mode not in {"original", "tts-aligned"}:
         raise PipelineStepError("generate_en_mp3", "Unknown subtitle sync mode.")
+    api_key = gemini_api_key or os.getenv("GEMINI_API_KEY")
+    shortening_enabled = bool(
+        translation_backend == "gemini" and tts_timing_mode == "no-overlap"
+        and api_key and aligned_srt_output is not None
+    )
+    if translation_backend == "gemini" and tts_timing_mode == "no-overlap" and not shortening_enabled:
+        log_pipeline("WARN  tts_shortening disabled reason=missing_key_or_subtitle_output")
     metadata_path = en_mp3.parent / f"{en_mp3.name}.meta.json"
     expected_metadata = build_en_mp3_metadata(
         en_srt,
@@ -2027,8 +2196,12 @@ def generate_en_mp3(
         tts_volume,
         tts_timing_mode,
         subs_sync_mode,
+        translation_backend,
+        gemini_model,
+        shortening_enabled,
     )
-    if not should_regenerate_en_mp3(en_mp3, metadata_path, expected_metadata, input_video, force):
+    missing_display = shortening_enabled and aligned_srt_output is not None and not aligned_srt_output.exists()
+    if not should_regenerate_en_mp3(en_mp3, metadata_path, expected_metadata, input_video, force or missing_display):
         return False
 
     print(f"[音声合成] {en_mp3}")
@@ -2049,6 +2222,8 @@ def generate_en_mp3(
             aligned_srt_output,
             synthesize_text_segment,
             tts_volume,
+            jp_reference_srt,
+            GeminiNarrationShortener(api_key, gemini_model) if shortening_enabled and api_key else None,
         )
     except TTSError as exc:
         raise PipelineStepError("generate_en_mp3", str(exc)) from None

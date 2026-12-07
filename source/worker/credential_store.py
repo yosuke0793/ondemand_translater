@@ -116,13 +116,21 @@ class CredentialStore:
             raise CredentialError("OSに保存したAPIキーを削除できません。アクセス許可を確認してください。") from exc
 
     def worker_credentials(self, provider: str, needs_translation: bool = True) -> dict[str, str]:
-        if provider == "argos" or not needs_translation:
+        if provider == "argos":
             return {}
         if provider != "gemini":
             raise ValueError("対応していない翻訳サービスです。")
-        key = self.effective_key(provider)
+        try:
+            key = self.effective_key(provider)
+        except CredentialError:
+            if needs_translation:
+                raise
+            print("[音声合成] APIキー保存先を読み取れないため、読み上げ文の短縮を行いません。", flush=True)
+            return {}
         if not key:
-            raise CredentialError("翻訳用APIキーが未設定です。「APIキー設定」で登録してから再度ジョブを追加してください。")
+            if needs_translation:
+                raise CredentialError("翻訳用APIキーが未設定です。「APIキー設定」で登録してから再度ジョブを追加してください。")
+            return {}
         return {self._variable(provider): key}
 
     def speech_credentials(self, backend: str, region: str = "") -> dict[str, str]:

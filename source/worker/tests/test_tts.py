@@ -533,6 +533,118 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_shortening_model_change_invalidates_audio_cache(self) -> None:
+        english, japanese, video, audio, metadata = (
+            self.directory / name for name in ("en.srt", "jp.srt", "input.mp4", "en.mp3", "meta.json")
+        )
+        english.write_text(SOURCE_SRT, encoding="utf-8")
+        japanese.write_text(SOURCE_SRT, encoding="utf-8")
+        video.touch()
+        audio.touch()
+        def metadata_for(model):
+            return pipeline.build_en_mp3_metadata(
+                english, japanese, video, "piper", "voice", "+0%", "no-overlap", "tts-aligned",
+                "gemini", model, True,
+            )
+        pipeline.write_en_mp3_metadata(metadata, metadata_for("model-a"))
+        with patch.object(pipeline, "get_media_duration_seconds", return_value=4.0):
+            self.assertFalse(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for("model-a"), video, False))
+            self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for("model-b"), video, False))
+
+    def test_shortening_uses_only_spoken_text_and_preserves_original_subtitle(self) -> None:
+        source = self.directory / "en.srt"
+        original = (
+            "1\n00:00:00,000 --> 00:00:00,700\nThis is a longer original sentence.\n\n"
+            "2\n00:00:01,000 --> 00:00:01,500\nNext.\n"
+        )
+        source.write_text(original, encoding="utf-8")
+        japanese = self.directory / "jp.srt"
+        japanese.write_text(original.replace("This is a longer original sentence.", "長い文です。").replace(
+            "Next.", "次です。"
+        ), encoding="utf-8")
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        synthesized, mixes = [], []
+
+        def synthesize(text, target, _text_file):
+            synthesized.append(text)
+            target.write_bytes(b"wav")
+
+        def duration(path):
+            if path == video:
+                return 3.0
+            if "short_" in path.name:
+                return 2.0
+            return 4.0 if path.name == "segment_unique_00001.wav" else 0.2
+
+        def mix(paths, target, length, **kwargs):
+            mixes.append((list(paths), kwargs.get("start_times_ms")))
+            target.write_bytes(b"audio")
+
+        shortener = Mock(return_value="A short sentence.")
+        def fit(source_path, target_path, duration, available, index):
+            return (0.8, 2.5) if "short_" in source_path.name else (1.6, 2.5)
+
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                patch.object(pipeline, "fit_tts_segment", side_effect=fit) as fit_mock, \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "original", aligned, synthesize,
+                jp_reference_srt=japanese, shorten_narration=shortener,
+            )
+        shortener.assert_called_once_with("長い文です。", "This is a longer original sentence.", 1)
+        self.assertIn("A short sentence.", synthesized)
+        self.assertNotIn("(This is a longer original sentence.)", " ".join(synthesized))
+        self.assertEqual(fit_mock.call_count, 2)
+        self.assertIn("segment_short_fitted_00001.wav", str(mixes[0][0][0]))
+        self.assertEqual(mixes[0][1], [0, 1000])
+        self.assertEqual(source.read_text(encoding="utf-8"), original)
+        result = aligned.read_text(encoding="utf-8")
+        self.assertIn("00:00:00,000 --> 00:00:00,700\nA short sentence.\n(This is a longer original sentence.)", result)
+
+    def test_failed_or_overlong_shortening_keeps_original_and_shifts(self) -> None:
+        for scenario in ("overlong", "synthesis_failure", "reference_mismatch"):
+            with self.subTest(scenario=scenario):
+                source = self.directory / "en.srt"
+                source.write_text("1\n00:00:00,000 --> 00:00:00,500\nOriginal sentence.\n\n"
+                                  "2\n00:00:01,000 --> 00:00:01,500\nNext.\n", encoding="utf-8")
+                japanese = self.directory / "jp.srt"
+                japanese.write_text(source.read_text().replace(
+                    "00:00:00,500", "00:00:00,600" if scenario == "reference_mismatch" else "00:00:00,500"
+                ), encoding="utf-8")
+                video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+                video.touch()
+                mixes = []
+
+                def synthesize(text, target, _text_file):
+                    if text == "Short." and scenario == "synthesis_failure":
+                        raise tts.TTSError("failed")
+                    target.write_bytes(b"wav")
+
+                def duration(path):
+                    if path == video:
+                        return 3.0
+                    return 4.0 if "00001" in path.name else 0.2
+
+                def mix(paths, target, length, **kwargs):
+                    mixes.append((list(paths), kwargs.get("start_times_ms")))
+                    target.write_bytes(b"audio")
+
+                shortener = Mock(return_value="Short.")
+                with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                        patch.object(pipeline, "fit_tts_segment", return_value=(1.6, 2.5)), \
+                        patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                        patch.object(pipeline, "sleep"):
+                    pipeline.generate_tts_mp3_from_segments(
+                        source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                        jp_reference_srt=japanese, shorten_narration=shortener,
+                    )
+                self.assertEqual(shortener.call_count, 0 if scenario == "reference_mismatch" else 1)
+                self.assertIn("segment_fitted_00001.wav", str(mixes[0][0][0]))
+                self.assertEqual(mixes[0][1], [0, 1600])
+                self.assertEqual(extract_srt_entries(aligned.read_text())[0].text, "Original sentence.")
+
     def test_over_limit_audio_shifts_following_segments_without_ffmpeg(self) -> None:
         source = self.directory / "en.srt"
         source.write_text(

@@ -408,10 +408,17 @@ class CredentialStoreTests(unittest.TestCase):
                 action()
             self.assertNotIn("secret", str(captured.exception))
 
-    def test_resume_and_argos_do_not_access_credentials(self) -> None:
+    def test_resume_uses_optional_gemini_key_and_argos_does_not_access_credentials(self) -> None:
         with patch.object(self.store, "effective_key", side_effect=AssertionError("should not access")):
             self.assertEqual(self.store.worker_credentials("argos"), {})
+        with patch.object(self.store, "effective_key", return_value="saved-secret"):
+            self.assertEqual(self.store.worker_credentials("gemini", False), {"GEMINI_API_KEY": "saved-secret"})
+        with patch.object(self.store, "effective_key", return_value=None):
             self.assertEqual(self.store.worker_credentials("gemini", False), {})
+        with patch.object(self.store, "effective_key", side_effect=CredentialError("secret")), \
+                patch("builtins.print") as warning:
+            self.assertEqual(self.store.worker_credentials("gemini", False), {})
+            self.assertNotIn("secret", str(warning.call_args))
 
     def test_missing_key_fails_explicitly(self) -> None:
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):

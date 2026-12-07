@@ -348,7 +348,12 @@ class LocalJobManager:
             protected: set[Path] = set()
             for job in all_jobs:
                 output = Path(job["output_video"]).expanduser().resolve()
-                protected.update((output, output.with_suffix(".srt"), output.with_name(f"{output.stem}_ja.srt")))
+                protected.update((
+                    output,
+                    output.with_suffix(".srt"),
+                    output.with_name(f"{output.stem}_ja.srt"),
+                    output.with_name(f"{output.stem}_original.srt"),
+                ))
             for job_id in selected:
                 job_dir = self.jobs_dir / job_id
                 if job_dir.is_symlink() or job_dir.resolve().parent != self.jobs_dir.resolve():
@@ -392,6 +397,7 @@ class LocalJobManager:
                     output,
                     output.with_suffix(".srt"),
                     output.with_name(f"{output.stem}_ja.srt"),
+                    output.with_name(f"{output.stem}_original.srt"),
                 ))
             removed = 0
             def report_walk_error(exc: OSError) -> None:
@@ -529,6 +535,11 @@ class LocalJobManager:
             if srt_path.exists():
                 output_srt_path = output_path.parent / f"{output_path.stem}.srt"
                 shutil.copy2(srt_path, output_srt_path)
+            original_srt_path = job_dir / "en.srt"
+            if original_srt_path.exists():
+                output_original_srt = output_path.with_name(f"{output_path.stem}_original.srt")
+                if original_srt_path.resolve() != output_original_srt.resolve():
+                    shutil.copy2(original_srt_path, output_original_srt)
             jp_srt_path = job_dir / "jp.srt"
             if jp_srt_path.exists():
                 output_jp_srt_path = output_path.parent / f"{output_path.stem}_ja.srt"

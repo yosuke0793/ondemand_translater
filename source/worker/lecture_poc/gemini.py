@@ -49,6 +49,43 @@ def request_gemini(
     )
 
 
+def request_short_narration(
+    japanese: str, english: str, api_key: str, model: str, *, timeout: int = 60,
+) -> requests.Response:
+    import requests
+
+    prompt = (
+        "Shorten the English narration for a lecture video. Use the Japanese source for context. "
+        "Preserve the essential meaning; do not invent facts, numbers, units, or technical terms. "
+        "The full original English will be displayed separately, so omit details if necessary. "
+        "Return only JSON with the schema {\"narration\":\"...\"}. "
+        "The narration must be one short English sentence without parentheses or markup.\n"
+        + json.dumps({"japanese": japanese, "english": english}, ensure_ascii=False)
+    )
+    return requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        headers={"x-goog-api-key": api_key},
+        auth=gemini_api_key_auth,
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+        },
+        timeout=timeout,
+        allow_redirects=False,
+    )
+
+
+def parse_short_narration(data: dict) -> str:
+    try:
+        payload = data["candidates"][0]["content"]["parts"][0]["text"]
+        narration = json.loads(payload)["narration"]
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise GeminiAlignmentError("Gemini short narration response is invalid") from None
+    if not isinstance(narration, str) or not narration.strip():
+        raise GeminiAlignmentError("Gemini short narration is empty")
+    return narration.strip()
+
+
 def request_translations(
     lines: list[str], api_key: str, model: str, *, timeout: int = 60,
 ) -> dict[str, str]:

@@ -21,6 +21,7 @@ def response(status=200, *, payload=None, retry_after=None):
     result.status_code = status
     result.url = "https://example.test/generate"
     result._content = json.dumps(payload).encode()
+    result._content_consumed = True
     if retry_after is not None:
         result.headers["Retry-After"] = retry_after
     return result
@@ -45,6 +46,50 @@ class GeminiTests(unittest.TestCase):
             request.kwargs["json"]["contents"][0]["parts"][0]["text"].split("\nInput:\n")[1]
             for request in self.post.call_args_list
         ]
+
+    def test_shortening_uses_header_auth_and_rejects_bad_numbers(self):
+        def narration(text):
+            return response(payload={"candidates": [{"content": {"parts": [
+                {"text": json.dumps({"narration": text})}
+            ]}}]})
+
+        self.post.side_effect = [narration("The result is 12."), narration("The result is 99.")]
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        self.assertEqual(shortener("結果は１２です", "The final result is 12 units.", 1), "The result is 12.")
+        self.assertIsNone(shortener("結果は１２です", "The final result is 12 units.", 2))
+        self.assertIn("reason=number_mismatch", self.output.getvalue())
+        self.assertEqual(self.post.call_args.kwargs["headers"], {"x-goog-api-key": FIXTURE_KEY})
+        self.assertFalse(self.post.call_args.kwargs["allow_redirects"])
+        self.assertNotIn(FIXTURE_KEY, self.output.getvalue())
+
+    def test_shortening_api_failure_disables_further_requests_and_does_not_log_key(self):
+        self.post.return_value = response(429)
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        self.assertIsNone(shortener("原文", "Original English sentence.", 1))
+        self.assertIsNone(shortener("原文", "Original English sentence.", 2))
+        self.assertEqual(self.post.call_count, 1)
+        self.assertIn("status=429", self.output.getvalue())
+        self.assertIn("reason=api_disabled", self.output.getvalue())
+        self.assertNotIn(FIXTURE_KEY, self.output.getvalue())
+
+    def test_invalid_shortening_response_and_markup_are_rejected(self):
+        self.post.side_effect = [
+            response(payload={}),
+            response(payload={"candidates": [{"content": {"parts": [
+                {"text": json.dumps({"narration": "Hi (added)."})}
+            ]}}]}),
+        ]
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        self.assertIsNone(shortener("原文", "Original English sentence.", 1))
+        self.assertIsNone(shortener("原文", "Original English sentence.", 2))
+        self.assertIn("reason=invalid_response", self.output.getvalue())
+        self.assertIn("reason=invalid_text", self.output.getvalue())
+
+    def test_shortening_rejects_changed_signed_and_decimal_numbers(self):
+        english = "The temperature was minus 12.5 degrees."
+        self.assertEqual(pipeline.valid_short_narration("-12.6 degrees.", "−１２．５度", english), "number_mismatch")
+        self.assertEqual(pipeline.valid_short_narration("-12.5 degrees.", "−１２．５度", english), None)
+        self.assertEqual(pipeline.valid_short_narration("-12 degrees.", "１２度", "It is 12 degrees."), "number_mismatch")
 
     def test_transient_http_errors_retry_with_backoff_and_header_auth(self):
         self.post.side_effect = [

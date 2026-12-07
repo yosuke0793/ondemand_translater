@@ -64,6 +64,7 @@ class LocalJobManagerTests(unittest.TestCase):
             output = Path(manager.get_job(job_id)["output_video"])
             preserved = [
                 output, output.with_suffix(".srt"), output.with_name(f"{output.stem}_ja.srt"),
+                output.with_name(f"{output.stem}_original.srt"),
                 job_dir / "pipeline.log", manager.logs_dir / f"{job_id}.log",
                 manager.data_dir / "settings.json", manager.data_dir / "engineering_terms_custom.csv",
             ]
@@ -263,6 +264,7 @@ class LocalJobManagerTests(unittest.TestCase):
             output_dir = root / "exports"
             job_id = manager.register_job(source, output_directory=output_dir)
             job_dir = manager.jobs_dir / job_id
+            (job_dir / "en.srt").write_text("original", encoding="utf-8")
             for name in ("final.mp4", "final_sub.mp4", "final_soft_sub.mp4", "video_overlay.mp4"):
                 (job_dir / name).write_bytes(b"intermediate")
             nested_dir = job_dir / "nested"
@@ -287,6 +289,7 @@ class LocalJobManagerTests(unittest.TestCase):
             self.assertTrue((manager.jobs_dir / other_job / "input.mp4").exists())
             self.assertTrue((output_dir / "lecture_translated.srt").exists())
             self.assertTrue((output_dir / "lecture_translated_ja.srt").exists())
+            self.assertEqual((output_dir / "lecture_translated_original.srt").read_text(), "original")
             self.assertTrue((job_dir / "audio.wav").exists())
             self.assertTrue((job_dir / "status.json").exists())
             self.assertTrue((manager.logs_dir / f"{job_id}.log").exists())
