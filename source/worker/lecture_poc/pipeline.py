@@ -169,13 +169,8 @@ def read_bool_env(name: str, default: bool) -> bool:
         return False
     return default
 
-# Default fallback order tries higher-capability Gemini models first.
-GEMINI_FALLBACK_MODELS_DEFAULT = [
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-1.5-pro",
-    "gemini-1.5-flash",
-]
+# Automatic fallbacks come from the current model catalog, not obsolete pinned names.
+GEMINI_FALLBACK_MODELS_DEFAULT: list[str] = []
 GEMINI_DISCOVER_MODELS_DEFAULT = True
 
 _GEMINI_AVAILABLE_MODELS_CACHE: set[str] | None = None
@@ -1397,6 +1392,8 @@ class GeminiNarrationShortener:
                 retryable = status in GEMINI_RETRY_STATUSES if status is not None else isinstance(
                     exc, (requests.Timeout, requests.ConnectionError)
                 )
+                if gemini_zero_quota(error_response):
+                    retryable = False
                 if retryable and attempt < 3:
                     retry_after = error_response.headers.get("Retry-After") if error_response is not None else None
                     retry_delay = max(60.0 if status == 429 else 0.0, gemini_retry_delay(attempt, retry_after))
@@ -1749,7 +1746,22 @@ class GeminiRequestError(RuntimeError):
 
 GEMINI_REQUEST_ATTEMPTS = 3
 GEMINI_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
-GEMINI_MAX_RETRY_DELAY = 30
+GEMINI_TRANSLATION_MAX_RETRY_DELAY = 120
+
+
+def gemini_zero_quota(response) -> bool:
+    if response is None or response.status_code != 429:
+        return False
+    try:
+        error = response.json().get("error", {})
+        for detail in error.get("details", []):
+            if detail.get("@type", "").endswith("google.rpc.QuotaFailure"):
+                for violation in detail.get("violations", []):
+                    if str(violation.get("quotaValue")) == "0":
+                        return True
+        return bool(re.search(r"\blimit:\s*0(?:\D|$)", str(error.get("message", ""))))
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def gemini_retry_delay(attempt: int, retry_after: str | None) -> float:
@@ -1846,11 +1858,11 @@ def fetch_available_gemini_models(gemini_api_key: str) -> set[str] | None:
 
 def gemini_model_rank(model_name: str) -> tuple[int, int, str]:
     name = model_name.lower()
-    if "pro" in name:
+    if "flash-lite" in name:
         tier = 0
-    elif "flash" in name and "lite" not in name:
+    elif "flash" in name:
         tier = 1
-    elif "lite" in name:
+    elif "pro" in name:
         tier = 2
     else:
         tier = 3
@@ -1882,7 +1894,11 @@ def resolve_gemini_model_candidates(primary_model: str, gemini_api_key: str) -> 
         seen.add(model)
         resolved.append(model)
 
-    extras = sorted((m for m in discovered if m not in seen), key=gemini_model_rank)
+    extras = sorted(
+        (m for m in discovered if m not in seen
+         and re.fullmatch(r"gemini-\d+(?:\.\d+)?-flash(?:-lite)?(?:-\d+)?", m)),
+        key=gemini_model_rank,
+    )
     return resolved + extras[:3]
 
 
@@ -1942,6 +1958,9 @@ def translate_lines_with_gemini(
                 status in GEMINI_RETRY_STATUSES if status is not None else
                 isinstance(exc, (requests.Timeout, requests.ConnectionError))
             )
+            if gemini_zero_quota(error_response):
+                retryable = False
+                print("[翻訳] gemini quota limit=0; このモデルの再試行を省略します")
             detail = build_exception_summary(exc, secrets=(gemini_api_key,))
             hint = (
                 "APIキーとアクセス権限を「APIキー設定」で確認してください。"
@@ -1957,7 +1976,11 @@ def translate_lines_with_gemini(
         else:
             break
         delay = gemini_retry_delay(attempt, retry_after)
-        if not retryable or attempt == GEMINI_REQUEST_ATTEMPTS or delay > GEMINI_MAX_RETRY_DELAY:
+        if status == 429:
+            delay = max(delay, 60.0)
+        elif status in {500, 502, 503, 504}:
+            delay = max(delay, 15.0 * 2 ** (attempt - 1))
+        if not retryable or attempt == GEMINI_REQUEST_ATTEMPTS or delay > GEMINI_TRANSLATION_MAX_RETRY_DELAY:
             if read_timeout and len(lines) >= 2 and _timeout_split_depth < 1:
                 return split_batch("読み取りタイムアウト", timeout=True)
             # Raise outside the handler so the raw requests exception is not chained.
@@ -2048,7 +2071,7 @@ def translate_with_gemini_candidates(source_text: str, api_key: str, model: str)
         try:
             return translate_with_gemini(source_text, api_key, current_model, translation_cache=cache)
         except GeminiRequestError as exc:
-            if not exc.retryable and exc.status != 404:
+            if not exc.retryable and exc.status not in {404, 429}:
                 raise
             exhausted_quota |= exc.status == 429
             other_failures |= exc.status not in {404, 429}

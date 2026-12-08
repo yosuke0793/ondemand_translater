@@ -133,7 +133,10 @@ class GeminiTests(unittest.TestCase):
         self.assertIn("reason=input_too_long", self.output.getvalue())
 
     def test_excessive_retry_after_and_auth_error_stop_without_early_retry(self):
-        for error in (response(429, retry_after="3600"), response(403)):
+        for error in (
+            response(429, retry_after="3600"), response(403),
+            response(429, payload={"error": {"message": "Quota exceeded, limit: 0, model: fixture"}}),
+        ):
             with self.subTest(status=error.status_code):
                 self.post.reset_mock()
                 self.sleep.reset_mock()
@@ -157,7 +160,7 @@ class GeminiTests(unittest.TestCase):
         ]
         result = pipeline.translate_lines_with_gemini(["first", "second"], FIXTURE_KEY, "model")
         self.assertEqual(result, {"first": "First", "second": "Second still second"})
-        self.assertEqual(self.sleep.call_args_list, [call(1.5), call(8)])
+        self.assertEqual(self.sleep.call_args_list, [call(15.0), call(60.0)])
         self.assertEqual(self.input_batches(), ["1\tfirst\n2\tsecond"] * 3)
         request = self.post.call_args
         self.assertNotIn("params", request.kwargs)
@@ -169,7 +172,7 @@ class GeminiTests(unittest.TestCase):
         self.post.side_effect = [
             translations((1, "incomplete")),
             translations((1, "First")),
-            response(503, retry_after="120"),
+            response(503, retry_after="121"),
             translations((1, "Second")),
         ]
         result = pipeline.translate_plain_lines(["first", "second", "first"], "gemini", FIXTURE_KEY, "a")
@@ -265,12 +268,54 @@ class GeminiTests(unittest.TestCase):
     def test_quota_only_failure_still_falls_back_to_argos(self):
         source = pipeline._build_srt_from_plain_lines(["first"])
         translated = pipeline._build_srt_from_plain_lines(["First"])
-        self.post.return_value = response(429, retry_after="120")
+        self.post.return_value = response(429, retry_after="121")
         with patch.object(pipeline, "resolve_gemini_model_candidates", return_value=["a", "b"]), \
                 patch.object(pipeline, "translate_with_argos", return_value=translated) as argos:
             self.assertEqual(pipeline.translate_with_gemini_candidates(source, FIXTURE_KEY, "a"), translated)
         argos.assert_called_once_with(source)
         self.assertEqual(self.post.call_count, 2)
+
+    def test_auto_fallback_uses_only_catalog_stable_flash_models(self):
+        catalog = {
+            "gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite",
+            "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools", "gemini-3-pro-image",
+            "gemini-3.8-flash-preview", "gemini-3.8-flash-image", "gemini-3.8-flash-tts",
+        }
+        with patch.dict("os.environ", {"GEMINI_FALLBACK_MODELS": ""}), \
+                patch.object(pipeline, "fetch_available_gemini_models", return_value=catalog):
+            self.assertEqual(pipeline.resolve_gemini_model_candidates("gemini-3.1-flash-lite", FIXTURE_KEY),
+                             ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"])
+        with patch.dict("os.environ", {"GEMINI_FALLBACK_MODELS": ""}), \
+                patch.object(pipeline, "fetch_available_gemini_models", return_value=None):
+            self.assertEqual(pipeline.resolve_gemini_model_candidates("primary", FIXTURE_KEY), ["primary"])
+
+    def test_explicit_model_fallback_remains_supported(self):
+        with patch.dict("os.environ", {"GEMINI_FALLBACK_MODELS": "gemini-pro,gemini-pro"}), \
+                patch.object(pipeline, "fetch_available_gemini_models", return_value={"gemini-pro"}):
+            self.assertEqual(pipeline.resolve_gemini_model_candidates("primary", FIXTURE_KEY),
+                             ["primary", "gemini-pro"])
+
+    def test_zero_quota_does_not_retry_and_moves_to_next_model(self):
+        for error in (
+            {"message": "Quota exceeded for metric: requests, limit: 0, model: fixture"},
+            {"details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                          "violations": [{"quotaValue": "0"}]}]},
+        ):
+            with self.subTest(error=error):
+                self.post.reset_mock()
+                self.sleep.reset_mock()
+                self.post.side_effect = [response(429, payload={"error": error}), translations((1, "First"))]
+                with patch.object(pipeline, "resolve_gemini_model_candidates", return_value=["a", "b"]):
+                    self.assertEqual(pipeline.translate_plain_lines(["first"], "gemini", FIXTURE_KEY, "a"),
+                                     {"first": "First"})
+                self.assertEqual(self.post.call_count, 2)
+                self.sleep.assert_not_called()
+
+    def test_busy_model_recovers_after_longer_backoff(self):
+        self.post.side_effect = [response(503), response(503), translations((1, "First"))]
+        self.assertEqual(pipeline.translate_lines_with_gemini(["first"], FIXTURE_KEY, "model"),
+                         {"first": "First"})
+        self.assertEqual(self.sleep.call_args_list, [call(15.0), call(30.0)])
 
     def test_model_discovery_keeps_auth_out_of_query(self):
         self.enter_context(patch.object(pipeline, "_GEMINI_AVAILABLE_MODELS_CACHE", None))
