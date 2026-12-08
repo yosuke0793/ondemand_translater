@@ -636,6 +636,8 @@ def generate_tts_mp3_from_segments(
             max_tempo = 1.0
             previous_end = 0.0
             max_shift = 0.0
+            previous_shift_ms = 0
+            recovered_count = 0
             for index, (entry, duration) in enumerate(zip(entries, segment_durations)):
                 if not math.isfinite(duration) or duration <= 0:
                     raise PipelineStepError(
@@ -644,7 +646,15 @@ def generate_tts_mp3_from_segments(
                 original_start = start_times_ms[index]
                 actual_start = max(original_start, math.ceil(previous_end * 1000.0))
                 scheduled_start_times_ms[index] = actual_start
+                shift_ms = actual_start - original_start
                 max_shift = max(max_shift, (actual_start - original_start) / 1000.0)
+                if previous_shift_ms > 0 and shift_ms == 0:
+                    recovered_count += 1
+                    log_pipeline(
+                        f"INFO  tts_shift_recovered subtitle={entry.index}, "
+                        f"start={original_start / 1000:.3f}s, previous_shift={previous_shift_ms / 1000:.3f}s"
+                    )
+                previous_shift_ms = shift_ms
                 if actual_start > original_start:
                     log_pipeline(
                         f"INFO  tts_shift subtitle={entry.index}, "
@@ -710,7 +720,7 @@ def generate_tts_mp3_from_segments(
                         except (TTSError, PipelineStepError, OSError) as exc:
                             log_pipeline(
                                 f"WARN  tts_shortening_rejected subtitle={entry.index}, "
-                                f"reason=synthesis_or_fit_failed, error={type(exc).__name__}"
+                                f"reason=synthesis_or_fit_failed, error={type(exc).__name__}: {exc}"
                             )
                         else:
                             if candidate_duration <= available:
@@ -738,7 +748,8 @@ def generate_tts_mp3_from_segments(
             log_pipeline(
                 f"INFO  tts_timing mode=no-overlap, compressed={compressed_count}, "
                 f"max_tempo={max_tempo:.6f}, max_shift={max_shift:.3f}s, "
-                f"audio_duration={audio_duration:.3f}s, shortened={shortened_count}"
+                f"audio_duration={audio_duration:.3f}s, shortened={shortened_count}, "
+                f"shift_recoveries={recovered_count}"
             )
         else:
             audio_duration = video_duration
@@ -849,17 +860,21 @@ def _run_tts_mix_layer(
 
 
 def run_command(command: list[str], step_name: str) -> None:
+    if Path(command[0]).name.lower() in {"ffmpeg", "ffmpeg.exe"}:
+        command = [command[0], "-hide_banner", "-loglevel", "warning", "-nostats", *command[1:]]
     try:
         subprocess.run(command, check=True)
     except subprocess.CalledProcessError as exc:
-        raise PipelineStepError(step_name, f"{step_name} failed") from exc
+        raise PipelineStepError(step_name, f"{step_name} failed (exit code {exc.returncode})") from exc
 
 
 def run_command_with_output(command: list[str], step_name: str) -> str:
     try:
         result = subprocess.run(command, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as exc:
-        raise PipelineStepError(step_name, f"{step_name} failed") from exc
+        if exc.stderr:
+            log_pipeline(f"ERROR {step_name}: {exc.stderr.strip()}")
+        raise PipelineStepError(step_name, f"{step_name} failed (exit code {exc.returncode})") from exc
     return result.stdout.strip()
 
 
@@ -1278,10 +1293,6 @@ def fit_tts_segment(
                 f"duration={duration:.6f}s -> {fitted_duration:.6f}s, slot={available:.6f}s"
             )
             return fitted_duration, tempo
-        log_pipeline(
-            f"INFO  tts_fit_overrun subtitle={subtitle_index}, tempo={tempo:.6f}, "
-            f"measured={fitted_duration:.6f}s, slot={available:.6f}s"
-        )
         if tempo >= max_tempo:
             log_pipeline(
                 f"INFO  tts_shift_required subtitle={subtitle_index}, "

@@ -392,6 +392,28 @@ SOURCE_SRT = (
 
 
 class TimingTests(unittest.TestCase):
+    def test_ffmpeg_output_is_concise_but_errors_are_not_captured_or_discarded(self) -> None:
+        command = ["ffmpeg", "-y", "-i", "input.wav", "output.wav"]
+        with patch.object(pipeline.subprocess, "run") as run:
+            pipeline.run_command(command, "generate_en_mp3")
+        self.assertEqual(run.call_args.args[0], [
+            "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostats",
+            "-y", "-i", "input.wav", "output.wav",
+        ])
+        self.assertEqual(run.call_args.kwargs, {"check": True})
+        self.assertEqual(command[1], "-y")
+        with patch.object(pipeline.subprocess, "run", side_effect=subprocess.CalledProcessError(7, command)), \
+                self.assertRaisesRegex(pipeline.PipelineStepError, "exit code 7"):
+            pipeline.run_command(command, "generate_en_mp3")
+
+    def test_failed_probe_logs_stderr_and_exit_code(self) -> None:
+        failure = subprocess.CalledProcessError(3, ["ffprobe"], stderr="invalid media data")
+        with patch.object(pipeline.subprocess, "run", side_effect=failure), \
+                patch.object(pipeline, "log_pipeline") as log, \
+                self.assertRaisesRegex(pipeline.PipelineStepError, "exit code 3"):
+            pipeline.run_command_with_output(["ffprobe"], "probe_duration")
+        log.assert_called_once_with("ERROR probe_duration: invalid media data")
+
     def test_selectable_caps_and_cli_reject_invalid_values(self) -> None:
         parser = build_parser()
         for value in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0):
@@ -569,6 +591,42 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_delay_is_partially_then_fully_absorbed_by_later_gaps(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:00,800\nOne.\n\n"
+            "2\n00:00:01,000 --> 00:00:02,800\nTwo.\n\n"
+            "3\n00:00:03,000 --> 00:00:04,800\nThree.\n\n"
+            "4\n00:00:05,000 --> 00:00:05,800\nFour.\n",
+            encoding="utf-8",
+        )
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        lengths = {"segment_unique_00001.wav": 2.0, "segment_unique_00002.wav": 1.5,
+                   "segment_unique_00003.wav": 0.2, "segment_unique_00004.wav": 0.2}
+        mixed = []
+        def duration(path):
+            return 7.0 if path == video else lengths[path.name]
+        def synthesize(text, path, text_file):
+            path.write_bytes(b"wav")
+        def mix(paths, path, length, **kwargs):
+            mixed.append((kwargs.get("start_times_ms"), length))
+            path.write_bytes(b"audio")
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                patch.object(pipeline, "log_pipeline") as log, patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                tts_max_tempo=1.0,
+            )
+        self.assertEqual(mixed[0], ([0, 2000, 3500, 5000], 7.0))
+        entries = extract_srt_entries(aligned.read_text(encoding="utf-8"))
+        self.assertEqual([entry.start_seconds for entry in entries], [0.0, 2.0, 3.5, 5.0])
+        self.assertEqual([entry.end_seconds for entry in entries], [2.0, 3.5, 3.7, 5.2])
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("tts_shift_recovered subtitle=4" in message for message in messages))
+        self.assertTrue(any("shift_recoveries=1" in message for message in messages))
+
     def test_batch_shortening_drives_audio_and_display_for_multiple_subtitles(self) -> None:
         source = self.directory / "en.srt"
         source.write_text(
@@ -807,6 +865,31 @@ class PipelineTimingTests(ScratchTest):
                 self.assertIn("segment_fitted_00001.wav", str(mixes[0][0][0]))
                 self.assertEqual(mixes[0][1], [0, 1600])
                 self.assertEqual(extract_srt_entries(aligned.read_text())[0].text, "Original sentence.")
+
+    def test_shortening_synthesis_error_logs_reason_without_secret(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text("1\n00:00:00,000 --> 00:00:01,000\nOriginal sentence.\n", encoding="utf-8")
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        def synthesize(text, path, text_file):
+            if text == "Short.":
+                raise tts.TTSError("Azure HTTP 429; key=test-secret")
+            path.write_bytes(b"wav")
+        def mix(paths, path, length, **kwargs):
+            path.write_bytes(b"audio")
+        with patch.dict(os.environ, {"AZURE_SPEECH_KEY": "test-secret"}), \
+                patch.object(pipeline, "PIPELINE_LOG_PATH", None), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                patch.object(pipeline, "get_media_duration_seconds",
+                             side_effect=lambda path: 1.0 if path == video else 3.0), \
+                patch.object(pipeline, "fit_tts_segment", return_value=(1.5, 2.0)), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                jp_reference_srt=source, shorten_narration=Mock(return_value="Short."),
+            )
+        self.assertIn("Azure HTTP 429", stdout.getvalue())
+        self.assertNotIn("test-secret", stdout.getvalue())
 
     def test_over_limit_audio_shifts_following_segments_without_ffmpeg(self) -> None:
         source = self.directory / "en.srt"

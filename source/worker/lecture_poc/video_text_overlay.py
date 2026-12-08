@@ -290,6 +290,10 @@ def overlay_translated_regions(
     subprocess.run(
         [
             "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-nostats",
             "-y",
             "-i",
             str(input_video),
