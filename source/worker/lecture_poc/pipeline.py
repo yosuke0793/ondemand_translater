@@ -462,7 +462,7 @@ def build_en_mp3_metadata(
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
     input_stat = input_video.stat()
     return {
-        "tts_pipeline_version": "6",
+        "tts_pipeline_version": "7",
         "shortening_backend": translation_backend,
         "shortening_model": gemini_model if shortening_enabled else "",
         "shortening_enabled": str(shortening_enabled),
@@ -514,6 +514,10 @@ def should_regenerate_en_mp3(
         return True
     print(f"[skip] en audio already exists: {en_mp3}")
     return False
+
+
+def needs_narration_shortening(duration: float, available: float) -> bool:
+    return duration > available + max(0.3, available * 0.01)
 
 
 def generate_tts_mp3_from_segments(
@@ -687,7 +691,10 @@ def generate_tts_mp3_from_segments(
                 fitted_duration, tempo = fit_tts_segment(
                     segment_paths[index], fitted_path, duration, available, entry.index, tts_max_tempo,
                 )
-                if fitted_duration > available and has_remaining_slot and shorten_narration is not None:
+                if (
+                    has_remaining_slot and shorten_narration is not None
+                    and needs_narration_shortening(fitted_duration, available)
+                ):
                     log_pipeline(
                         f"INFO  tts_shortening_attempt subtitle={entry.index}, "
                         f"reason=overrun, slot={available:.6f}s, original_fitted={fitted_duration:.6f}s"
@@ -700,7 +707,8 @@ def generate_tts_mp3_from_segments(
                                 else math.floor(video_duration * 1000.0)
                             )
                             slot = (next_end - start_times_ms[next_index]) / 1000.0
-                            if segment_durations[next_index] > slot * tts_max_tempo * 0.95:
+                            estimated_duration = segment_durations[next_index] / (tts_max_tempo * 0.95)
+                            if needs_narration_shortening(estimated_duration, slot):
                                 future.append((
                                     entries[next_index].index, jp_entries[next_index].text,
                                     entries[next_index].text,

@@ -632,6 +632,50 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_shortening_threshold_uses_both_absolute_and_relative_overrun(self) -> None:
+        for duration, available, expected in (
+            (1.003, 1.0, False),
+            (1.3, 1.0, False),
+            (1.301, 1.0, True),
+            (50.5, 50.0, False),
+            (50.501, 50.0, True),
+        ):
+            with self.subTest(duration=duration, available=available):
+                self.assertEqual(pipeline.needs_narration_shortening(duration, available), expected)
+
+    def test_small_overrun_shifts_original_without_shortening_or_prefetch(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:00,500\nOriginal sentence.\n\n"
+            "2\n00:00:01,000 --> 00:00:01,500\nNext.\n", encoding="utf-8"
+        )
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        video.touch()
+        mixed = []
+        def duration(path):
+            return 3.0 if path == video else (2.0 if "00001" in path.name else 0.2)
+        def synthesize(text, path, text_file):
+            path.write_bytes(b"wav")
+        def mix(paths, path, length, **kwargs):
+            mixed.append((list(paths), kwargs.get("start_times_ms")))
+            path.write_bytes(b"audio")
+        shortener, prefetch = Mock(return_value="Short."), Mock()
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
+                patch.object(pipeline, "fit_tts_segment", return_value=(1.003, 2.0)), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
+                patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "no-overlap", "tts-aligned", aligned, synthesize,
+                jp_reference_srt=source, shorten_narration=shortener, prefetch_narration=prefetch,
+            )
+        shortener.assert_not_called()
+        prefetch.assert_not_called()
+        self.assertIn("segment_fitted_00001.wav", str(mixed[0][0][0]))
+        self.assertEqual(mixed[0][1], [0, 1003])
+        entries = extract_srt_entries(aligned.read_text(encoding="utf-8"))
+        self.assertEqual(entries[0].text, "Original sentence.")
+        self.assertEqual(entries[1].start_seconds, 1.003)
+
     def test_delay_is_partially_then_fully_absorbed_by_later_gaps(self) -> None:
         source = self.directory / "en.srt"
         source.write_text(
@@ -723,7 +767,7 @@ class PipelineTimingTests(ScratchTest):
         def duration(path):
             if path == video:
                 return 4.0
-            return 3.0 if path.name in ("segment_unique_00001.wav", "segment_unique_00002.wav") else 0.3
+            return 3.0 if path.name in ("segment_unique_00001.wav", "segment_unique_00002.wav") else 4.25
         def synthesize(text, path, text_file):
             path.write_bytes(b"wav")
         def mix(paths, path, length, **kwargs):
@@ -758,7 +802,7 @@ class PipelineTimingTests(ScratchTest):
             path.write_bytes(b"audio")
         prefetch = Mock()
         with patch.object(pipeline, "get_media_duration_seconds", side_effect=duration), \
-                patch.object(pipeline, "fit_tts_segment", side_effect=[(1.5, 2.0), (0.75, 2.0)]), \
+                patch.object(pipeline, "fit_tts_segment", side_effect=[(1.5, 2.0), (0.85, 2.0)]), \
                 patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix), \
                 patch.object(pipeline, "sleep"):
             pipeline.generate_tts_mp3_from_segments(
@@ -793,6 +837,10 @@ class PipelineTimingTests(ScratchTest):
         with patch.object(pipeline, "get_media_duration_seconds", return_value=4.0):
             self.assertFalse(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
             self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(5.0), video, False))
+            old_metadata = metadata_for(2.0)
+            old_metadata["tts_pipeline_version"] = "6"
+            pipeline.write_en_mp3_metadata(metadata, old_metadata)
+            self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
 
     def test_shortening_model_change_invalidates_audio_cache(self) -> None:
         english, japanese, video, audio, metadata = (
