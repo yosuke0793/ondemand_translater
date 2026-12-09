@@ -392,19 +392,49 @@ SOURCE_SRT = (
 
 
 class TimingTests(unittest.TestCase):
-    def test_ffmpeg_output_is_concise_but_errors_are_not_captured_or_discarded(self) -> None:
+    def test_ffmpeg_known_warnings_are_summarized_and_unknown_errors_preserved(self) -> None:
         command = ["ffmpeg", "-y", "-i", "input.wav", "output.wav"]
-        with patch.object(pipeline.subprocess, "run") as run:
-            pipeline.run_command(command, "generate_en_mp3")
-        self.assertEqual(run.call_args.args[0], [
+        stderr = (
+            "Guessed Channel Layout for Input Stream #0.0 : mono\n"
+            "[in#0/wav @ 0x123] Guessed Channel Layout: mono\n"
+            "[flac @ 0x123] encoding as 24 bits-per-sample\n"
+            "Unknown warning\n"
+            "Conversion failed!\n"
+        )
+        with patch.object(pipeline.subprocess, "Popen") as popen, \
+                patch("sys.stderr", new_callable=io.StringIO) as error_output, \
+                patch.object(pipeline, "log_pipeline") as log:
+            process = popen.return_value.__enter__.return_value
+            process.stderr = io.StringIO(stderr)
+            process.wait.return_value = 7
+            with self.assertRaisesRegex(pipeline.PipelineStepError, "exit code 7"):
+                pipeline.run_command(command, "generate_en_mp3")
+        self.assertEqual(popen.call_args.args[0], [
             "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostats",
             "-y", "-i", "input.wav", "output.wav",
         ])
-        self.assertEqual(run.call_args.kwargs, {"check": True})
+        self.assertEqual(error_output.getvalue(), "Unknown warning\nConversion failed!\n")
+        log.assert_called_once_with(
+            "WARN  ffmpeg_warning_summary step=generate_en_mp3, flac_24bit=1, guessed_mono_layout=2"
+        )
         self.assertEqual(command[1], "-y")
-        with patch.object(pipeline.subprocess, "run", side_effect=subprocess.CalledProcessError(7, command)), \
-                self.assertRaisesRegex(pipeline.PipelineStepError, "exit code 7"):
-            pipeline.run_command(command, "generate_en_mp3")
+
+    def test_ffmpeg_warnings_are_aggregated_across_stage_even_on_failure(self) -> None:
+        with patch.object(pipeline.subprocess, "Popen") as popen, \
+                patch.object(pipeline, "log_pipeline") as log:
+            process = popen.return_value.__enter__.return_value
+            process.wait.return_value = 0
+
+            def run_twice():
+                for _ in range(2):
+                    process.stderr = io.StringIO("Guessed Channel Layout for Input Stream #0:0 : mono\n")
+                    pipeline.run_command(["ffmpeg"], "generate_en_mp3")
+                raise ValueError("failure")
+
+            with self.assertRaises(ValueError):
+                pipeline.run_pipeline_stage("generate_en_mp3", run_twice)
+        messages = [item.args[0] for item in log.call_args_list]
+        self.assertIn("WARN  ffmpeg_warning_summary step=generate_en_mp3, guessed_mono_layout=2", messages)
 
     def test_failed_probe_logs_stderr_and_exit_code(self) -> None:
         failure = subprocess.CalledProcessError(3, ["ffprobe"], stderr="invalid media data")

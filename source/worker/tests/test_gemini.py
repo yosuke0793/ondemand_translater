@@ -193,6 +193,58 @@ class GeminiTests(unittest.TestCase):
         self.assertIn("/b:generateContent", self.post.call_args.args[0])
         self.sleep.assert_not_called()
 
+    def test_batch_size_adapts_after_consecutive_splits_and_reports_metrics(self):
+        sizes = []
+
+        def fake_post(*args, **kwargs):
+            prompt = kwargs["json"]["contents"][0]["parts"][0]["text"]
+            lines = prompt.split("\nInput:\n")[1].splitlines()
+            sizes.append(len(lines))
+            if len(lines) == 4:
+                return translations((1, "incomplete"))
+            return translations(*[(index, f"English {index}") for index in range(1, len(lines) + 1)])
+
+        self.post.side_effect = fake_post
+        source = pipeline._build_srt_from_plain_lines([f"original {i}" for i in range(12)])
+        with patch.object(pipeline, "GEMINI_ONE_SHOT_MAX_TEXTS", 4), \
+                patch.object(pipeline, "GEMINI_BATCH_MAX_TEXTS", 4):
+            result = pipeline.translate_with_gemini(source, FIXTURE_KEY, "model")
+        self.assertEqual(len(pipeline._extract_plain_lines_from_srt(result)), 12)
+        self.assertEqual(sizes, [4, 2, 2, 4, 2, 2, 2, 2])
+        output = self.output.getvalue()
+        self.assertIn("initial_batch=4, final_batch=2, requests=8, retries=0, splits=2", output)
+        self.assertIn("invalid_response:2", output)
+        self.assertNotIn("original", output)
+        self.assertNotIn(FIXTURE_KEY, output)
+
+    def test_default_batches_start_at_fifty(self):
+        sizes = []
+
+        def fake_post(*args, **kwargs):
+            prompt = kwargs["json"]["contents"][0]["parts"][0]["text"]
+            lines = prompt.split("\nInput:\n")[1].splitlines()
+            sizes.append(len(lines))
+            return translations(*[(index, f"English {index}") for index in range(1, len(lines) + 1)])
+
+        self.post.side_effect = fake_post
+        source = pipeline._build_srt_from_plain_lines([f"original {i}" for i in range(101)])
+        with patch.object(pipeline, "GEMINI_ONE_SHOT_MAX_TEXTS", 50), \
+                patch.object(pipeline, "GEMINI_BATCH_MAX_TEXTS", 120):
+            pipeline.translate_with_gemini(source, FIXTURE_KEY, "model")
+        self.assertEqual(sizes, [50, 50, 1])
+
+    def test_timeout_type_and_summary_are_reported_on_failure(self):
+        self.post.side_effect = requests.ReadTimeout(f"secret {FIXTURE_KEY}")
+        source = pipeline._build_srt_from_plain_lines(["private text"])
+        with self.assertRaises(pipeline.GeminiRequestError):
+            pipeline.translate_with_gemini(source, FIXTURE_KEY, "model")
+        output = self.output.getvalue()
+        self.assertIn("error=read_timeout", output)
+        self.assertIn("requests=3, retries=2, splits=0", output)
+        self.assertIn("read_timeout:3", output)
+        self.assertNotIn("private text", output)
+        self.assertNotIn(FIXTURE_KEY, output)
+
     def test_read_timeout_splits_even_after_alignment_split(self):
         timeout = requests.ReadTimeout("read timed out")
         self.post.side_effect = [

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import unicodedata
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 from time import perf_counter, sleep
 
 from .ffmpeg_filters import escape_filter_value
@@ -128,7 +130,7 @@ TRANSCRIPTION_PRESETS: dict[str, TranscriptionSettings] = {
 
 GEMINI_BATCH_MAX_TEXTS_DEFAULT = 120
 GEMINI_BATCH_MAX_CHARS_DEFAULT = 48_000
-GEMINI_ONE_SHOT_MAX_TEXTS_DEFAULT = 100
+GEMINI_ONE_SHOT_MAX_TEXTS_DEFAULT = 50
 TTS_MIX_BATCH_SIZE = 32
 
 
@@ -183,6 +185,8 @@ class PipelineStepError(RuntimeError):
 
 
 PIPELINE_LOG_PATH: Path | None = None
+_FFMPEG_WARNING_COUNTS: Counter[str] | None = None
+_FFMPEG_WARNING_LOCK = Lock()
 DEFAULT_WHISPER_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "whisper_initial_prompt.txt"
 WHISPER_INITIAL_PROMPT_MAX_CHARS = 480
 
@@ -197,14 +201,22 @@ def log_pipeline(message: str) -> None:
 
 
 def run_pipeline_stage(stage_name: str, func, *args) -> bool | None:
+    global _FFMPEG_WARNING_COUNTS
+
     started_at = perf_counter()
     log_pipeline(f"START {stage_name}")
+    counts: Counter[str] = Counter()
+    previous_counts = _FFMPEG_WARNING_COUNTS
+    _FFMPEG_WARNING_COUNTS = counts
     try:
         result = func(*args)
     except Exception:
         elapsed = perf_counter() - started_at
         log_pipeline(f"FAIL  {stage_name} ({elapsed:.1f}s)")
         raise
+    finally:
+        _FFMPEG_WARNING_COUNTS = previous_counts
+        log_ffmpeg_warning_summary(counts, stage_name)
     elapsed = perf_counter() - started_at
     log_pipeline(f"DONE  {stage_name} ({elapsed:.1f}s)")
     return result
@@ -854,11 +866,49 @@ def _run_tts_mix_layer(
     run_command(command, "generate_en_mp3")
 
 
+def log_ffmpeg_warning_summary(counts: Counter[str], step_name: str) -> None:
+    if counts:
+        summary = ", ".join(f"{name}={count}" for name, count in sorted(counts.items()))
+        log_pipeline(f"WARN  ffmpeg_warning_summary step={step_name}, {summary}")
+
+
+def ffmpeg_known_warning(line: str) -> str | None:
+    if (
+        re.fullmatch(r"Guessed Channel Layout for Input Stream #\d+[:.]\d+ : mono", line)
+        or re.fullmatch(r"\[in#\d+/[a-zA-Z0-9_,]+ @ 0x[0-9a-fA-F]+\] Guessed Channel Layout: mono", line)
+    ):
+        return "guessed_mono_layout"
+    if re.fullmatch(r"\[flac @ 0x[0-9a-fA-F]+\] encoding as 24 bits-per-sample", line):
+        return "flac_24bit"
+    return None
+
+
 def run_command(command: list[str], step_name: str) -> None:
-    if Path(command[0]).name.lower() in {"ffmpeg", "ffmpeg.exe"}:
+    is_ffmpeg = Path(command[0]).name.lower() in {"ffmpeg", "ffmpeg.exe"}
+    if is_ffmpeg:
         command = [command[0], "-hide_banner", "-loglevel", "warning", "-nostats", *command[1:]]
     try:
-        subprocess.run(command, check=True)
+        if not is_ffmpeg:
+            subprocess.run(command, check=True)
+            return
+        local_counts: Counter[str] = Counter()
+        with subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace") as process:
+            assert process.stderr is not None
+            for line in process.stderr:
+                warning = ffmpeg_known_warning(line.rstrip("\r\n"))
+                if warning:
+                    local_counts[warning] += 1
+                else:
+                    print(line, end="", file=sys.stderr, flush=True)
+            returncode = process.wait()
+        with _FFMPEG_WARNING_LOCK:
+            counts = _FFMPEG_WARNING_COUNTS
+            if counts is not None:
+                counts.update(local_counts)
+        if counts is None:
+            log_ffmpeg_warning_summary(local_counts, step_name)
+        if returncode:
+            raise subprocess.CalledProcessError(returncode, command)
     except subprocess.CalledProcessError as exc:
         raise PipelineStepError(step_name, f"{step_name} failed (exit code {exc.returncode})") from exc
 
@@ -1925,6 +1975,14 @@ def translate_with_argos(source_text: str) -> str:
     return translate_srt_text_lines(source_text, translate_line)
 
 
+@dataclass
+class GeminiTranslationStats:
+    requests: int = 0
+    retries: int = 0
+    splits: int = 0
+    errors: Counter[str] = field(default_factory=Counter)
+
+
 def translate_lines_with_gemini(
     lines: list[str],
     gemini_api_key: str,
@@ -1933,13 +1991,17 @@ def translate_lines_with_gemini(
     *,
     cache: dict[str, str] | None = None,
     _timeout_split_depth: int = 0,
+    _stats: GeminiTranslationStats | None = None,
 ) -> dict[str, str]:
     import requests
 
     if cache is None:
         cache = {}
+    if _stats is None:
+        _stats = GeminiTranslationStats()
 
     def split_batch(detail: str, *, timeout: bool = False) -> dict[str, str]:
+        _stats.splits += 1
         midpoint = len(lines) // 2
         left, right = lines[:midpoint], lines[midpoint:]
         print(
@@ -1949,17 +2011,18 @@ def translate_lines_with_gemini(
         )
         translated_left = translate_lines_with_gemini(
             left, gemini_api_key, gemini_model, _split_depth=_split_depth + 1,
-            cache=cache, _timeout_split_depth=_timeout_split_depth + int(timeout),
+            cache=cache, _timeout_split_depth=_timeout_split_depth + int(timeout), _stats=_stats,
         )
         translated_right = translate_lines_with_gemini(
             right, gemini_api_key, gemini_model, _split_depth=_split_depth + 1,
-            cache=cache, _timeout_split_depth=_timeout_split_depth + int(timeout),
+            cache=cache, _timeout_split_depth=_timeout_split_depth + int(timeout), _stats=_stats,
         )
         return translated_left | translated_right
 
     for attempt in range(1, GEMINI_REQUEST_ATTEMPTS + 1):
         response = None
         try:
+            _stats.requests += 1
             response = request_gemini(lines, gemini_api_key, gemini_model)
             response.raise_for_status()
             if not 200 <= response.status_code < 300:
@@ -1967,6 +2030,14 @@ def translate_lines_with_gemini(
         except requests.RequestException as exc:
             error_response = exc.response if exc.response is not None else response
             status = error_response.status_code if error_response is not None else None
+            error_kind = (
+                f"http_{status}" if status is not None else
+                "read_timeout" if isinstance(exc, requests.ReadTimeout) else
+                "connect_timeout" if isinstance(exc, requests.ConnectTimeout) else
+                "timeout" if isinstance(exc, requests.Timeout) else
+                "connection_error" if isinstance(exc, requests.ConnectionError) else "request_error"
+            )
+            _stats.errors[error_kind] += 1
             retryable = (
                 status in GEMINI_RETRY_STATUSES if status is not None else
                 isinstance(exc, (requests.Timeout, requests.ConnectionError))
@@ -1996,13 +2067,16 @@ def translate_lines_with_gemini(
             raise last_error
         print(
             "[翻訳] "
-            f"gemini retry: status={status}, attempt={attempt}/{GEMINI_REQUEST_ATTEMPTS}, wait={delay:.1f}s"
+            f"gemini retry: status={status}, error={error_kind}, "
+            f"attempt={attempt}/{GEMINI_REQUEST_ATTEMPTS}, wait={delay:.1f}s"
         )
+        _stats.retries += 1
         sleep(delay)
 
     try:
         translated = parse_gemini_translations(response.json(), lines)
     except (GeminiAlignmentError, ValueError) as exc:
+        _stats.errors["invalid_response"] += 1
         detail = str(exc) if isinstance(exc, GeminiAlignmentError) else "Gemini の応答 JSON が不正です"
     else:
         cache.update(translated)
@@ -2034,24 +2108,44 @@ def translate_with_gemini(
     pending_lines = [line for line in unique_lines if line not in translation_cache]
     # The former one-shot path could resend the same failed batch.
     max_texts = min(GEMINI_ONE_SHOT_MAX_TEXTS, GEMINI_BATCH_MAX_TEXTS)
+    initial_max_texts = max_texts
+    consecutive_splits = 0
+    stats = GeminiTranslationStats()
+    started_at = perf_counter()
     batch: list[str] = []
     batch_chars = 0
 
     def flush_batch() -> None:
-        nonlocal batch, batch_chars
+        nonlocal batch, batch_chars, max_texts, consecutive_splits
         if batch:
-            translate_lines_with_gemini(batch, gemini_api_key, gemini_model, cache=translation_cache)
+            splits_before = stats.splits
+            translate_lines_with_gemini(
+                batch, gemini_api_key, gemini_model, cache=translation_cache, _stats=stats,
+            )
+            consecutive_splits = consecutive_splits + 1 if stats.splits > splits_before else 0
+            if consecutive_splits >= 2 and max_texts > 1:
+                max_texts = max(1, max_texts // 2)
+                consecutive_splits = 0
+                print(f"[翻訳] gemini batch size reduced: max={max_texts}")
             batch = []
             batch_chars = 0
 
-    for line in pending_lines:
-        if batch and (
-            len(batch) >= max_texts or batch_chars + len(line) > GEMINI_BATCH_MAX_CHARS
-        ):
-            flush_batch()
-        batch.append(line)
-        batch_chars += len(line)
-    flush_batch()
+    try:
+        for line in pending_lines:
+            if batch and (
+                len(batch) >= max_texts or batch_chars + len(line) > GEMINI_BATCH_MAX_CHARS
+            ):
+                flush_batch()
+            batch.append(line)
+            batch_chars += len(line)
+        flush_batch()
+    finally:
+        errors = ",".join(f"{key}:{value}" for key, value in sorted(stats.errors.items())) or "none"
+        print(
+            f"[翻訳] gemini summary: initial_batch={initial_max_texts}, final_batch={max_texts}, "
+            f"requests={stats.requests}, retries={stats.retries}, splits={stats.splits}, "
+            f"errors={errors}, elapsed={perf_counter() - started_at:.1f}s"
+        )
 
     rendered_blocks: list[str] = []
     for block_lines in split_srt_blocks(source_text):
