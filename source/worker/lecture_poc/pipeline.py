@@ -1396,7 +1396,7 @@ class GeminiNarrationShortener:
                     retryable = False
                 if retryable and attempt < 3:
                     retry_after = error_response.headers.get("Retry-After") if error_response is not None else None
-                    retry_delay = max(60.0 if status == 429 else 0.0, gemini_retry_delay(attempt, retry_after))
+                    retry_delay = gemini_retry_delay_for_status(attempt, status, retry_after)
                     if retry_delay > 120:
                         retry_delay = None
                 log_pipeline(
@@ -1781,6 +1781,19 @@ def gemini_retry_delay(attempt: int, retry_after: str | None) -> float:
     return delay
 
 
+def gemini_retry_delay_for_status(
+    attempt: int,
+    status: int | None,
+    retry_after: str | None,
+) -> float:
+    delay = gemini_retry_delay(attempt, retry_after)
+    if status == 429:
+        return max(delay, 60.0)
+    if status in {500, 502, 503, 504}:
+        return max(delay, 15.0 * 2 ** (attempt - 1))
+    return delay
+
+
 def get_gemini_fallback_models(primary_model: str) -> list[str]:
     raw = os.getenv("GEMINI_FALLBACK_MODELS", "").strip()
     if not raw:
@@ -1975,11 +1988,7 @@ def translate_lines_with_gemini(
             retry_after = error_response.headers.get("Retry-After") if error_response is not None else None
         else:
             break
-        delay = gemini_retry_delay(attempt, retry_after)
-        if status == 429:
-            delay = max(delay, 60.0)
-        elif status in {500, 502, 503, 504}:
-            delay = max(delay, 15.0 * 2 ** (attempt - 1))
+        delay = gemini_retry_delay_for_status(attempt, status, retry_after)
         if not retryable or attempt == GEMINI_REQUEST_ATTEMPTS or delay > GEMINI_TRANSLATION_MAX_RETRY_DELAY:
             if read_timeout and len(lines) >= 2 and _timeout_split_depth < 1:
                 return split_batch("読み取りタイムアウト", timeout=True)

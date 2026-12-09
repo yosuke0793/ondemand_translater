@@ -75,6 +75,18 @@ class GeminiTests(unittest.TestCase):
         self.sleep.assert_called_once_with(75)
         self.assertIn("status=429", self.output.getvalue())
 
+    def test_shortening_503_uses_busy_backoff_and_recovers(self):
+        self.post.side_effect = [
+            response(503),
+            response(503),
+            narrations((1, "Short."), (2, "Next.")),
+        ]
+        shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
+        shortener.prefetch([(1, "原文", "Original English sentence."), (2, "次", "Next English sentence.")])
+        self.assertEqual(shortener("原文", "Original English sentence.", 1), "Short.")
+        self.assertEqual(shortener("次", "Next English sentence.", 2), "Next.")
+        self.assertEqual(self.sleep.call_args_list, [call(15.0), call(30.0)])
+
     def test_shortening_repeated_429_is_bounded_and_does_not_log_key(self):
         self.post.side_effect = [response(429), response(429), response(429)]
         shortener = pipeline.GeminiNarrationShortener(FIXTURE_KEY, "model")
