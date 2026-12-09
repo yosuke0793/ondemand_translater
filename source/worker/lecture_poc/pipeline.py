@@ -876,9 +876,14 @@ def ffmpeg_known_warning(line: str) -> str | None:
     if (
         re.fullmatch(r"Guessed Channel Layout for Input Stream #\d+[:.]\d+ : mono", line)
         or re.fullmatch(r"\[in#\d+/[a-zA-Z0-9_,]+ @ 0x[0-9a-fA-F]+\] Guessed Channel Layout: mono", line)
+        or re.fullmatch(r"\[aist#\d+:\d+/pcm_s16le @ 0x[0-9a-fA-F]+\] Guessed Channel Layout: mono", line)
     ):
         return "guessed_mono_layout"
-    if re.fullmatch(r"\[flac @ 0x[0-9a-fA-F]+\] encoding as 24 bits-per-sample", line):
+    if re.fullmatch(
+        r"\[flac @ 0x[0-9a-fA-F]+\] encoding as 24 bits-per-sample"
+        r"(?:, more is considered experimental\. Add -strict experimental if you want to encode more than 24 bits-per-sample)?",
+        line,
+    ):
         return "flac_24bit"
     return None
 

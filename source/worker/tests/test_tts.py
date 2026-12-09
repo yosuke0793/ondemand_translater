@@ -397,7 +397,13 @@ class TimingTests(unittest.TestCase):
         stderr = (
             "Guessed Channel Layout for Input Stream #0.0 : mono\n"
             "[in#0/wav @ 0x123] Guessed Channel Layout: mono\n"
+            "[aist#0:0/pcm_s16le @ 0xABC123] Guessed Channel Layout: mono\n"
             "[flac @ 0x123] encoding as 24 bits-per-sample\n"
+            "[flac @ 0xabc123] encoding as 24 bits-per-sample, more is considered experimental. "
+            "Add -strict experimental if you want to encode more than 24 bits-per-sample\n"
+            "[aist#0:0/pcm_s16le @ 0x123] Guessed Channel Layout: stereo\n"
+            "[aist#0:0/pcm_s16le @ 0x123] Guessed Channel Layout: mono (unexpected)\n"
+            "[flac @ 0x123] encoding as 24 bits-per-sample, unexpected warning\n"
             "Unknown warning\n"
             "Conversion failed!\n"
         )
@@ -413,9 +419,14 @@ class TimingTests(unittest.TestCase):
             "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostats",
             "-y", "-i", "input.wav", "output.wav",
         ])
-        self.assertEqual(error_output.getvalue(), "Unknown warning\nConversion failed!\n")
+        self.assertEqual(error_output.getvalue(), (
+            "[aist#0:0/pcm_s16le @ 0x123] Guessed Channel Layout: stereo\n"
+            "[aist#0:0/pcm_s16le @ 0x123] Guessed Channel Layout: mono (unexpected)\n"
+            "[flac @ 0x123] encoding as 24 bits-per-sample, unexpected warning\n"
+            "Unknown warning\nConversion failed!\n"
+        ))
         log.assert_called_once_with(
-            "WARN  ffmpeg_warning_summary step=generate_en_mp3, flac_24bit=1, guessed_mono_layout=2"
+            "WARN  ffmpeg_warning_summary step=generate_en_mp3, flac_24bit=2, guessed_mono_layout=3"
         )
         self.assertEqual(command[1], "-y")
 
