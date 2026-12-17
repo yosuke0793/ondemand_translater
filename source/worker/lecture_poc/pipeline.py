@@ -36,7 +36,11 @@ from .srt_utils import (
     translate_srt_text_lines,
 )
 from .video_text_overlay import detect_video_text_regions, overlay_translated_regions
-from .tts import DEFAULT_TTS_MAX_TEMPO, TTSError, create_backend, validate_max_tempo, validate_tts_settings, volume_gain
+from .tts import (
+    DEFAULT_TTS_MAX_TEMPO, DEFAULT_TTS_TIMING_MODE, TTS_TIMING_MODES,
+    TTSError, create_backend, validate_max_tempo, validate_tts_settings, volume_gain,
+)
+from .tts_timing import NarrationPlan, plan_narration
 
 
 @dataclass(frozen=True)
@@ -57,7 +61,7 @@ class PipelineConfig:
     transcription_device: str = "auto"
     transcription_compute_type: str | None = None
     tts_workers: int = 1
-    tts_timing_mode: str = "no-overlap"
+    tts_timing_mode: str = DEFAULT_TTS_TIMING_MODE
     tts_backend: str = "piper"
     subs_sync_mode: str = "tts-aligned"
     lowpass_cutoff_hz: float = 6500.0
@@ -281,9 +285,10 @@ def run_pipeline(config: PipelineConfig) -> None:
     run_pipeline_stage("write_en_txt", write_en_txt, en_srt, en_txt, config.force)
 
     generate_force = config.force
+    sync_mode = "tts-aligned" if config.tts_timing_mode == "smooth" else config.subs_sync_mode
     if (
-        config.tts_timing_mode == "no-overlap"
-        and (config.subs_sync_mode == "tts-aligned" or (
+        config.tts_timing_mode != "strict"
+        and (sync_mode == "tts-aligned" or (
             config.translation_backend == "gemini"
             and bool(config.gemini_api_key or os.getenv("GEMINI_API_KEY"))
         ))
@@ -304,7 +309,7 @@ def run_pipeline(config: PipelineConfig) -> None:
         config.tts_workers,
         config.tts_timing_mode,
         config.tts_backend,
-        config.subs_sync_mode,
+        sync_mode,
         en_aligned_srt,
         config.translation_backend,
         config.gemini_api_key,
@@ -313,10 +318,10 @@ def run_pipeline(config: PipelineConfig) -> None:
     )
 
     subtitle_for_video = en_srt
-    if config.tts_timing_mode == "no-overlap" and en_aligned_srt.exists():
+    if config.tts_timing_mode != "strict" and en_aligned_srt.exists():
         subtitle_for_video = en_aligned_srt
         log_pipeline("INFO  subtitle_timing source=en_aligned.srt")
-    elif config.subs_sync_mode == "tts-aligned" and config.tts_timing_mode == "no-overlap":
+    elif sync_mode == "tts-aligned" and config.tts_timing_mode != "strict":
         log_pipeline("WARN  subtitle_timing requested tts-aligned but en_aligned.srt was not found")
     else:
         log_pipeline("INFO  subtitle_timing source=en.srt")
@@ -462,7 +467,7 @@ def build_en_mp3_metadata(
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
     input_stat = input_video.stat()
     return {
-        "tts_pipeline_version": "7",
+        "tts_pipeline_version": "8",
         "shortening_backend": translation_backend,
         "shortening_model": gemini_model if shortening_enabled else "",
         "shortening_enabled": str(shortening_enabled),
@@ -520,6 +525,156 @@ def needs_narration_shortening(duration: float, available: float) -> bool:
     return duration > available + max(0.3, available * 0.01)
 
 
+@dataclass(frozen=True)
+class _SpeechClip:
+    path: Path
+    duration: float
+    tempo: float = 1.0
+
+
+def _try_short_clip(
+    candidate: str, segment_dir: Path, index: int, subtitle_index: int, available: float,
+    max_tempo: float, synthesize_text_segment,
+) -> tuple[_SpeechClip, _SpeechClip] | None:
+    path = segment_dir / f"segment_short_{index + 1:05d}.wav"
+    text_file = path.with_suffix(".txt")
+    try:
+        text_file.write_text(candidate + "\n", encoding="utf-8")
+        synthesize_text_segment(candidate, path, text_file)
+        source = _SpeechClip(path, get_media_duration_seconds(path))
+        if not math.isfinite(source.duration) or source.duration <= 0:
+            raise PipelineStepError("generate_en_mp3", "invalid short narration duration")
+        fitted = source
+        if source.duration > available:
+            target = segment_dir / f"segment_short_fitted_{index + 1:05d}.wav"
+            duration, tempo = fit_tts_segment(path, target, source.duration, available, subtitle_index, max_tempo)
+            fitted = _SpeechClip(target, duration, tempo)
+    except (TTSError, PipelineStepError, OSError) as exc:
+        log_pipeline(
+            f"WARN  tts_shortening_rejected subtitle={subtitle_index}, "
+            f"reason=synthesis_or_fit_failed, error={type(exc).__name__}: {exc}"
+        )
+        return None
+    if fitted.duration > available:
+        log_pipeline(
+            f"INFO  tts_shortening_rejected subtitle={subtitle_index}, "
+            f"reason=still_overrun, duration={fitted.duration:.6f}s, slot={available:.6f}s"
+        )
+        return None
+    log_pipeline(
+        f"INFO  tts_shortening_accepted subtitle={subtitle_index}, "
+        f"duration={fitted.duration:.6f}s, tempo={fitted.tempo:.6f}"
+    )
+    return source, fitted
+
+
+def _smooth_narration(
+    entries: list[SRTEntry], starts_ms: list[int], video_end_ms: int, sources: list[_SpeechClip],
+    segment_dir: Path, max_tempo: float, jp_entries: list[SRTEntry], display_texts: list[str],
+    synthesize_text_segment, shorten_narration, prefetch_narration,
+) -> tuple[list[int], list[_SpeechClip]]:
+    ends_ms = [round(entry.end_seconds * 1000) for entry in entries]
+    plan = plan_narration(starts_ms, ends_ms, [s.duration for s in sources], video_end_ms, max_tempo)
+
+    def render(i: int, timing: NarrationPlan) -> _SpeechClip:
+        source = sources[i]
+        if timing.tempos[i] <= 1.0:
+            return source
+        target = segment_dir / f"segment_fitted_{i + 1:05d}.wav"
+        duration, tempo = fit_tts_segment(
+            source.path, target, source.duration, timing.slots_ms[i] / 1000, entries[i].index,
+            max_tempo, minimum_tempo=timing.tempos[i],
+        )
+        return _SpeechClip(target, duration, tempo)
+
+    fitted = [render(i, plan) for i in range(len(entries))]
+    measured = [clip.duration for clip in fitted]
+    shortened = set()
+    if shorten_narration is not None:
+        available = plan.available_seconds(measured)
+        pending = [
+            i for i, clip in enumerate(fitted)
+            if clip.tempo >= max_tempo and needs_narration_shortening(clip.duration, available[i])
+        ]
+        for pos, i in enumerate(pending):
+            # Earlier replacements may already have freed enough time for this line.
+            if not needs_narration_shortening(measured[i], available[i]):
+                continue
+            entry = entries[i]
+            log_pipeline(
+                f"INFO  tts_shortening_attempt subtitle={entry.index}, reason=overrun, "
+                f"slot={available[i]:.6f}s, original_fitted={measured[i]:.6f}s"
+            )
+            if prefetch_narration is not None:
+                prefetch_narration([
+                    (entries[j].index, jp_entries[j].text, entries[j].text)
+                    for j in pending[pos:pos + 20] if needs_narration_shortening(measured[j], available[j])
+                ])
+            candidate = shorten_narration(jp_entries[i].text, entry.text, entry.index)
+            if candidate is None:
+                continue
+            result = _try_short_clip(
+                candidate, segment_dir, i, entry.index, available[i], max_tempo, synthesize_text_segment,
+            )
+            if result is not None:
+                sources[i], fitted[i] = result
+                measured[i] = fitted[i].duration
+                shortened.add(i)
+                display_texts[i] = f"{candidate}\n({entry.text})"
+                available = plan.available_seconds(measured)
+
+    if shortened:
+        # Remove obsolete peaks and ramps. Re-render changed lines from their
+        # uncompressed WAVs, never by stretching already compressed audio.
+        revised = plan_narration(starts_ms, ends_ms, [s.duration for s in sources], video_end_ms, max_tempo)
+        for i in range(len(entries)):
+            if i in shortened:
+                if revised.tempos[i] == fitted[i].tempo:
+                    continue
+                try:
+                    replacement = render(i, revised)
+                except PipelineStepError as exc:
+                    log_pipeline(
+                        f"WARN  tts_replan subtitle={entries[i].index}, keeping measured short clip: {exc}"
+                    )
+                    continue
+                if replacement.duration <= revised.slots_ms[i] / 1000:
+                    fitted[i] = replacement
+            elif revised.tempos[i] != plan.tempos[i] or revised.slots_ms[i] != plan.slots_ms[i]:
+                fitted[i] = render(i, revised)
+        plan = revised
+        measured = [clip.duration for clip in fitted]
+
+    return plan.place(starts_ms, measured), fitted
+
+
+def _log_narration_timing(
+    mode: str, entries: list[SRTEntry], starts_ms: list[int], original_durations: list[float],
+    actual: list[int], measured: list[float], tempos: list[float], display_texts: list[str],
+    audio_duration: float,
+) -> None:
+    shifts = [a - s for a, s in zip(actual, starts_ms)]
+    shortened = [text != entry.text for text, entry in zip(display_texts, entries)]
+    for i, entry in enumerate(entries):
+        log_pipeline(
+            f"INFO  tts_segment subtitle={entry.index}, original_start={starts_ms[i] / 1000:.3f}s, "
+            f"original_end={entry.end_seconds:.3f}s, raw={original_durations[i]:.6f}s, "
+            f"actual_start={actual[i] / 1000:.3f}s, duration={measured[i]:.6f}s, "
+            f"tempo={tempos[i]:.6f}, shortened={int(shortened[i])}"
+        )
+    jumps = [abs(a - b) for a, b in zip(tempos, tempos[1:])]
+    gaps = [max(0, (b - a) / 1000 - d) for a, b, d in zip(actual, actual[1:], measured)]
+    recoveries = sum(a > 0 and b == 0 for a, b in zip(shifts, shifts[1:]))
+    log_pipeline(
+        f"INFO  tts_timing mode={mode}, compressed={sum(t > 1 for t in tempos)}, "
+        f"max_tempo={max(tempos):.6f}, max_shift={max(shifts) / 1000:.3f}s, "
+        f"audio_duration={audio_duration:.3f}s, shortened={sum(shortened)}, "
+        f"shift_recoveries={recoveries}, max_lead={-min(shifts) / 1000:.3f}s, "
+        f"max_jump={max(jumps, default=0):.6f}, mean_jump={sum(jumps) / max(1, len(jumps)):.6f}, "
+        f"gaps={sum(gaps):.3f}s"
+    )
+
+
 def generate_tts_mp3_from_segments(
     en_srt: Path,
     input_video: Path,
@@ -542,7 +697,9 @@ def generate_tts_mp3_from_segments(
     entries = [entry for entry in raw_entries if entry.text.strip()]
     video_duration = get_media_duration_seconds(input_video)
     start_times_ms = build_tts_start_times(entries, tts_timing_mode)
-    no_overlap = tts_timing_mode == "no-overlap"
+    no_overlap = tts_timing_mode != "strict"
+    if tts_timing_mode == "smooth":
+        subs_sync_mode = "tts-aligned"
     if no_overlap:
         build_tts_time_slots(entries, start_times_ms, video_duration)
 
@@ -624,9 +781,10 @@ def generate_tts_mp3_from_segments(
 
         segment_paths = [segment_path_by_text[entry.text.strip()] for entry in entries]
         segment_durations = [segment_duration_by_text[entry.text.strip()] for entry in entries]
+        original_durations = segment_durations.copy()
+        tempos = [1.0] * len(entries)
         scheduled_start_times_ms = list(start_times_ms)
         display_texts = [entry.text for entry in entries]
-        shortened_count = 0
         jp_entries = extract_srt_entries(jp_reference_srt.read_text(encoding="utf-8")) if (
             no_overlap and shorten_narration is not None and jp_reference_srt is not None
         ) else []
@@ -643,24 +801,30 @@ def generate_tts_mp3_from_segments(
             log_pipeline("WARN  tts_shortening disabled reason=subtitle_alignment_mismatch")
             shorten_narration = None
         if no_overlap:
-            compressed_count = 0
-            max_tempo = 1.0
-            previous_end = 0.0
-            max_shift = 0.0
-            previous_shift_ms = 0
-            recovered_count = 0
-            for index, (entry, duration) in enumerate(zip(entries, segment_durations)):
+            for entry, duration in zip(entries, segment_durations):
                 if not math.isfinite(duration) or duration <= 0:
                     raise PipelineStepError(
                         "generate_en_mp3", f"字幕 #{entry.index}: 音声の長さが不正です: {duration}"
                     )
+        if tts_timing_mode == "smooth":
+            scheduled_start_times_ms, fitted = _smooth_narration(
+                entries, start_times_ms, math.floor(video_duration * 1000),
+                [_SpeechClip(path, d) for path, d in zip(segment_paths, segment_durations)],
+                segment_dir, tts_max_tempo, jp_entries, display_texts,
+                synthesize_text_segment, shorten_narration, prefetch_narration,
+            )
+            segment_paths = [clip.path for clip in fitted]
+            segment_durations = [clip.duration for clip in fitted]
+            tempos = [clip.tempo for clip in fitted]
+        elif no_overlap:
+            previous_end = 0.0
+            previous_shift_ms = 0
+            for index, (entry, duration) in enumerate(zip(entries, segment_durations)):
                 original_start = start_times_ms[index]
                 actual_start = max(original_start, math.ceil(previous_end * 1000.0))
                 scheduled_start_times_ms[index] = actual_start
                 shift_ms = actual_start - original_start
-                max_shift = max(max_shift, (actual_start - original_start) / 1000.0)
                 if previous_shift_ms > 0 and shift_ms == 0:
-                    recovered_count += 1
                     log_pipeline(
                         f"INFO  tts_shift_recovered subtitle={entry.index}, "
                         f"start={original_start / 1000:.3f}s, previous_shift={previous_shift_ms / 1000:.3f}s"
@@ -716,65 +880,33 @@ def generate_tts_mp3_from_segments(
                         prefetch_narration(future)
                     candidate = shorten_narration(jp_entries[index].text, entry.text, entry.index)
                     if candidate is not None:
-                        candidate_path = segment_dir / f"segment_short_{index + 1:05d}.wav"
-                        candidate_fitted = segment_dir / f"segment_short_fitted_{index + 1:05d}.wav"
-                        candidate_text_file = segment_dir / f"segment_short_{index + 1:05d}.txt"
-                        try:
-                            candidate_text_file.write_text(candidate + "\n", encoding="utf-8")
-                            synthesize_text_segment(candidate, candidate_path, candidate_text_file)
-                            candidate_duration = get_media_duration_seconds(candidate_path)
-                            if not math.isfinite(candidate_duration) or candidate_duration <= 0:
-                                raise PipelineStepError("generate_en_mp3", "invalid short narration duration")
-                            candidate_tempo = 1.0
-                            if candidate_duration > available:
-                                candidate_duration, candidate_tempo = fit_tts_segment(
-                                    candidate_path, candidate_fitted, candidate_duration, available, entry.index,
-                                    tts_max_tempo,
-                                )
-                                candidate_path = candidate_fitted
-                        except (TTSError, PipelineStepError, OSError) as exc:
-                            log_pipeline(
-                                f"WARN  tts_shortening_rejected subtitle={entry.index}, "
-                                f"reason=synthesis_or_fit_failed, error={type(exc).__name__}: {exc}"
-                            )
-                        else:
-                            if candidate_duration <= available:
-                                fitted_path, fitted_duration, tempo = (
-                                    candidate_path, candidate_duration, candidate_tempo
-                                )
-                                display_texts[index] = f"{candidate}\n({entry.text})"
-                                shortened_count += 1
-                                log_pipeline(
-                                    f"INFO  tts_shortening_accepted subtitle={entry.index}, "
-                                    f"duration={candidate_duration:.6f}s, tempo={candidate_tempo:.6f}"
-                                )
-                            else:
-                                log_pipeline(
-                                    f"INFO  tts_shortening_rejected subtitle={entry.index}, "
-                                    f"reason=still_overrun, duration={candidate_duration:.6f}s, "
-                                    f"slot={available:.6f}s"
-                                )
+                        result = _try_short_clip(
+                            candidate, segment_dir, index, entry.index, available, tts_max_tempo,
+                            synthesize_text_segment,
+                        )
+                        if result is not None:
+                            _, clip = result
+                            fitted_path, fitted_duration, tempo = clip.path, clip.duration, clip.tempo
+                            display_texts[index] = f"{candidate}\n({entry.text})"
                 segment_paths[index] = fitted_path
                 segment_durations[index] = fitted_duration
-                compressed_count += 1
-                max_tempo = max(max_tempo, tempo)
+                tempos[index] = tempo
                 previous_end = actual_start / 1000.0 + fitted_duration
-            audio_duration = max(video_duration, previous_end)
-            log_pipeline(
-                f"INFO  tts_timing mode=no-overlap, compressed={compressed_count}, "
-                f"max_tempo={max_tempo:.6f}, max_shift={max_shift:.3f}s, "
-                f"audio_duration={audio_duration:.3f}s, shortened={shortened_count}, "
-                f"shift_recoveries={recovered_count}"
+
+        audio_duration = video_duration
+        if no_overlap:
+            audio_duration = max(video_duration, scheduled_start_times_ms[-1] / 1000 + segment_durations[-1])
+            _log_narration_timing(
+                tts_timing_mode, entries, start_times_ms, original_durations, scheduled_start_times_ms,
+                segment_durations, tempos, display_texts, audio_duration,
             )
-        else:
-            audio_duration = video_duration
 
         aligned_srt_text = None
+        timing_changed = scheduled_start_times_ms != start_times_ms or audio_duration > video_duration
         if no_overlap and aligned_srt_output is not None and (
-            subs_sync_mode == "tts-aligned" or max_shift > 0 or audio_duration > video_duration
-            or ensure_display_output
+            subs_sync_mode == "tts-aligned" or timing_changed or ensure_display_output
         ):
-            use_original_times = subs_sync_mode == "original" and max_shift == 0 and audio_duration <= video_duration
+            use_original_times = subs_sync_mode == "original" and not timing_changed
             aligned_srt_text = build_aligned_srt_text(
                 en_srt.read_text(encoding="utf-8"),
                 entries,
@@ -1269,7 +1401,7 @@ def build_tts_start_times(
     entries: list[SRTEntry],
     tts_timing_mode: str,
 ) -> list[int]:
-    if tts_timing_mode not in {"strict", "no-overlap"}:
+    if tts_timing_mode not in TTS_TIMING_MODES:
         raise PipelineStepError("generate_en_mp3", f"Unknown tts timing mode: {tts_timing_mode}")
 
     start_times_ms: list[int] = []
@@ -1306,7 +1438,7 @@ def build_tts_time_slots(
 
 def fit_tts_segment(
     source: Path, target: Path, duration: float, available: float, subtitle_index: int,
-    max_tempo: float = DEFAULT_TTS_MAX_TEMPO,
+    max_tempo: float = DEFAULT_TTS_MAX_TEMPO, *, minimum_tempo: float = 1.0,
 ) -> tuple[float, float]:
     validate_max_tempo(max_tempo)
     if not math.isfinite(available) or available <= 0:
@@ -1326,7 +1458,7 @@ def fit_tts_segment(
             f"required_tempo={required_tempo:.6f}, tempo=1.000000"
         )
         return duration, 1.0
-    tempo = min(required_tempo, max_tempo)
+    tempo = min(max(required_tempo, minimum_tempo), max_tempo)
     minimum_step = 0.001
     while True:
         try:
@@ -2426,16 +2558,18 @@ def generate_en_mp3(
         tts_max_tempo = validate_max_tempo(tts_max_tempo)
     except TTSError as exc:
         raise PipelineStepError("generate_en_mp3", str(exc)) from None
-    if tts_timing_mode not in {"strict", "no-overlap"}:
+    if tts_timing_mode not in TTS_TIMING_MODES:
         raise PipelineStepError("generate_en_mp3", "Unknown TTS timing mode.")
     if subs_sync_mode not in {"original", "tts-aligned"}:
         raise PipelineStepError("generate_en_mp3", "Unknown subtitle sync mode.")
+    if tts_timing_mode == "smooth":
+        subs_sync_mode = "tts-aligned"
     api_key = gemini_api_key or os.getenv("GEMINI_API_KEY")
     shortening_enabled = bool(
-        translation_backend == "gemini" and tts_timing_mode == "no-overlap"
+        translation_backend == "gemini" and tts_timing_mode != "strict"
         and api_key and aligned_srt_output is not None
     )
-    if translation_backend == "gemini" and tts_timing_mode == "no-overlap" and not shortening_enabled:
+    if translation_backend == "gemini" and tts_timing_mode != "strict" and not shortening_enabled:
         log_pipeline("WARN  tts_shortening disabled reason=missing_key_or_subtitle_output")
     metadata_path = en_mp3.parent / f"{en_mp3.name}.meta.json"
     expected_metadata = build_en_mp3_metadata(
@@ -2452,7 +2586,10 @@ def generate_en_mp3(
         shortening_enabled,
         tts_max_tempo,
     )
-    missing_display = shortening_enabled and aligned_srt_output is not None and not aligned_srt_output.exists()
+    missing_display = (
+        (shortening_enabled or tts_timing_mode == "smooth")
+        and aligned_srt_output is not None and not aligned_srt_output.exists()
+    )
     if not should_regenerate_en_mp3(en_mp3, metadata_path, expected_metadata, input_video, force or missing_display):
         return False
 

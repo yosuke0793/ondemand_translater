@@ -21,6 +21,7 @@ from xml.etree import ElementTree
 from lecture_poc import pipeline, tts
 from lecture_poc.__main__ import build_parser, ensure_python_dependencies, main
 from lecture_poc.srt_utils import extract_srt_entries
+from lecture_poc.tts_timing import plan_narration
 
 
 def wav_bytes(duration: float = 0.1, frequency: float = 440.0, sample_rate: int = 24000) -> bytes:
@@ -50,6 +51,8 @@ class SettingsTests(unittest.TestCase):
                 patch("lecture_poc.__main__.run_pipeline") as run:
             self.assertEqual(main(["--input", "i", "--outdir", "o", "--tts-max-tempo", "3.5"]), 0)
         self.assertEqual(run.call_args.args[0].tts_max_tempo, 3.5)
+        self.assertEqual(run.call_args.args[0].tts_timing_mode, "smooth")
+        self.assertEqual(run.call_args.args[0].subs_sync_mode, "tts-aligned")
 
     def test_deepl_api_and_cli_are_removed(self) -> None:
         parser = build_parser()
@@ -392,6 +395,36 @@ SOURCE_SRT = (
 
 
 class TimingTests(unittest.TestCase):
+    def test_shared_time_and_ramps_reduce_peaks_without_accumulating_delay(self) -> None:
+        starts = list(range(0, 40000, 4000))
+        raw = [3.2, 3.2, 5.2, 3.2, 8.0, 3.2, 3.2, 3.2, 3.2, 6.0]
+        plan = plan_narration(starts, [s + 4000 for s in starts], raw, 40000, 2.0)
+        self.assertAlmostEqual(max(plan.tempos), 8 / 6)
+        self.assertTrue(all(1 <= t <= 2 for t in plan.tempos))
+        for a, b in zip(plan.tempos, plan.tempos[1:]):
+            self.assertLessEqual(abs(b - a), 0.2 + 1e-9)
+        lengths = [d / t for d, t in zip(raw, plan.tempos)]
+        actual = plan.place(starts, lengths)
+        self.assertEqual(actual[0], 0)
+        self.assertEqual(actual[4:6], [15500, 21500])
+        for i, (s, a) in enumerate(zip(starts, actual)):
+            self.assertTrue(-500 <= a - s <= 1500)
+            self.assertLessEqual(a + math.ceil(lengths[i] * 1000), (actual + [40000])[i + 1])
+
+    def test_pause_stops_ramp_and_prevents_early_start_but_not_required_shift(self) -> None:
+        starts = [0, 3000, 4000]
+        plan = plan_narration(starts, [1000, 4000, 5000], [1.0, 4.0, 1.0], 5000, 2.0)
+        self.assertEqual(plan.tempos, [1.0, 2.0, 2.0])
+        self.assertEqual(plan.place(starts, [1.0, 2.0, 0.5]), [0, 3000, 5000])
+        self.assertEqual(plan.place(starts, [3.0001, 2.0, 0.5]), [0, 3001, 5001])
+
+    def test_smooth_placement_reserves_exact_milliseconds_and_uses_released_time(self) -> None:
+        starts = [0, 4030, 5030]
+        plan = plan_narration(starts, [2000, 5030, 6030], [4.03, 3.6, 3.6], 6030, 2.0)
+        self.assertEqual(plan.place(starts, [4.03, 0.2, 1.5]), [0, 4030, 4530])
+        self.assertEqual(plan.available_seconds([4.03, 1.8, 1.8])[-1], 1.0)
+        self.assertEqual(plan.available_seconds([4.03, 0.2, 1.8])[-1], 1.5)
+
     def test_ffmpeg_known_warnings_are_summarized_and_unknown_errors_preserved(self) -> None:
         command = ["ffmpeg", "-y", "-i", "input.wav", "output.wav"]
         stderr = (
@@ -632,6 +665,71 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_smooth_small_overrun_keeps_speech_and_recovers_even_at_one_x(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nFirst.\n\n"
+            "2\n00:00:01,000 --> 00:00:03,000\nSecond.\n\n"
+            "3\n00:00:03,000 --> 00:00:04,000\nThird.\n", encoding="utf-8",
+        )
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        lengths = {video: 4.0}
+        def synthesize(text, path, text_file):
+            lengths[path] = 2.503 if text == "First." else 0.2
+        def mix(paths, target, duration, **kwargs):
+            target.touch()
+        shortener, prefetch = Mock(), Mock()
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=lengths.__getitem__), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix) as mixer, \
+                patch.object(pipeline, "fit_tts_segment") as fit, patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "smooth", "original", aligned, synthesize, tts_max_tempo=1.0,
+                jp_reference_srt=source, shorten_narration=shortener, prefetch_narration=prefetch,
+            )
+        shortener.assert_not_called()
+        prefetch.assert_not_called()
+        fit.assert_not_called()
+        self.assertEqual(mixer.call_args_list[0].kwargs["start_times_ms"], [0, 2503, 3000])
+        entries = extract_srt_entries(aligned.read_text(encoding="utf-8"))
+        self.assertEqual([e.end_seconds for e in entries], [2.503, 2.703, 3.2])
+
+    def test_smooth_batches_measured_overruns_and_replans_after_shortening(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nFirst original sentence.\n\n"
+            "2\n00:00:01,000 --> 00:00:02,000\nSecond original sentence.\n", encoding="utf-8",
+        )
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "audio.mp3", "aligned.srt"))
+        lengths = {video: 2.0}
+        def synthesize(text, path, text_file):
+            lengths[path] = 3.6 if "original" in text else 0.8
+        def mix(paths, target, duration, **kwargs):
+            target.touch()
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"content": {"parts": [{"text": json.dumps({
+            "narrations": [{"id": 2, "narration": "Second."}, {"id": 1, "narration": "First."}]
+        })}]}}]}
+        shortener = pipeline.GeminiNarrationShortener("test", "model")
+        with patch.object(pipeline, "request_short_narrations", return_value=response) as request, \
+                patch.object(pipeline, "get_media_duration_seconds", side_effect=lengths.__getitem__), \
+                patch.object(pipeline, "fit_tts_segment", return_value=(1.8, 2.0)) as fit, \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix) as mixer, \
+                patch.object(pipeline, "sleep"):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "smooth", "original", aligned, synthesize,
+                jp_reference_srt=source, shorten_narration=shortener, prefetch_narration=shortener.prefetch,
+            )
+        request.assert_called_once()
+        self.assertEqual([row["id"] for row in request.call_args.args[0]], [1, 2])
+        self.assertEqual(fit.call_count, 2)
+        self.assertEqual(mixer.call_args_list[0].kwargs["start_times_ms"], [0, 1000])
+        self.assertTrue(all("segment_short_" in p.name for p in mixer.call_args_list[0].args[0]))
+        entries = extract_srt_entries(aligned.read_text(encoding="utf-8"))
+        self.assertEqual([e.text for e in entries], [
+            "First. (First original sentence.)", "Second. (Second original sentence.)",
+        ])
+        self.assertEqual([e.end_seconds for e in entries], [0.8, 1.8])
+
     def test_shortening_threshold_uses_both_absolute_and_relative_overrun(self) -> None:
         for duration, available, expected in (
             (1.003, 1.0, False),
@@ -838,7 +936,7 @@ class PipelineTimingTests(ScratchTest):
             self.assertFalse(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
             self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(5.0), video, False))
             old_metadata = metadata_for(2.0)
-            old_metadata["tts_pipeline_version"] = "6"
+            old_metadata["tts_pipeline_version"] = "7"
             pipeline.write_en_mp3_metadata(metadata, old_metadata)
             self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
 
@@ -1031,7 +1129,8 @@ class PipelineTimingTests(ScratchTest):
 
         stages["generate_en_mp3"].side_effect = generate_audio
         config = pipeline.PipelineConfig(
-            video, self.directory, burn_subs=True, subs_sync_mode="original", tts_max_tempo=3.5,
+            video, self.directory, burn_subs=True, tts_timing_mode="no-overlap",
+            subs_sync_mode="original", tts_max_tempo=3.5,
         )
         with patch.multiple(pipeline, **stages), patch.object(
             pipeline, "ensure_ffmpeg",
@@ -1104,6 +1203,42 @@ class AudioIntegrationTests(ScratchTest):
         quiet = patch.object(pipeline, "run_command", side_effect=quiet_command)
         quiet.start()
         self.addCleanup(quiet.stop)
+
+    def test_smooth_borrows_before_shortening_and_aligns_to_measured_audio(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:02,000\nShort.\n\n"
+            "2\n00:00:02,000 --> 00:00:04,000\nLong.\n\n"
+            "3\n00:00:04,000 --> 00:00:06,000\nShort.\n", encoding="utf-8",
+        )
+        video, output, aligned = (self.directory / name for name in ("input.wav", "audio.mp3", "aligned.srt"))
+        video.write_bytes(wav_bytes(6, 0))
+        def synthesize(text, path, text_file):
+            path.write_bytes(wav_bytes(5.0 if text == "Long." else 1.0))
+        shortener, prefetch = Mock(), Mock()
+        original_mixer = pipeline._run_tts_mix_layer
+        clips = []
+        def mix(paths, target, duration, **kwargs):
+            if kwargs.get("include_silence"):
+                clips.extend(zip(kwargs["start_times_ms"], map(pipeline.get_media_duration_seconds, paths)))
+            original_mixer(paths, target, duration, **kwargs)
+        with patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "smooth", "original", aligned, synthesize,
+                jp_reference_srt=source, shorten_narration=shortener, prefetch_narration=prefetch,
+            )
+        shortener.assert_not_called()
+        prefetch.assert_not_called()
+        entries = extract_srt_entries(aligned.read_text(encoding="utf-8"))
+        self.assertTrue(1.5 <= entries[1].start_seconds < 2.0)
+        self.assertTrue(4.0 < entries[2].start_seconds <= 5.5)
+        self.assertGreater(clips[1][1], 3.5)
+        self.assertLessEqual(entries[-1].end_seconds, 6.0)
+        for i, (start_ms, duration) in enumerate(clips):
+            self.assertEqual(entries[i].start_seconds, start_ms / 1000)
+            self.assertAlmostEqual(entries[i].end_seconds, start_ms / 1000 + duration, delta=0.00051)
+            if i:
+                self.assertGreaterEqual(start_ms, clips[i - 1][0] + math.ceil(clips[i - 1][1] * 1000))
 
     def test_piper_rate_waveform_fits_after_atempo_length_plateau(self) -> None:
         source = self.directory / "piper-rate.wav"
@@ -1245,7 +1380,11 @@ class AudioIntegrationTests(ScratchTest):
                 "no-overlap", "piper", "tts-aligned", aligned,
             )
         aligned_entries = extract_srt_entries(aligned.read_text(encoding="utf-8"))
-        self.assertEqual([entry.start_seconds for entry in aligned_entries], [0.0, 0.25, 1.4])
+        first, second, third = aligned_entries
+        self.assertEqual((first.start_seconds, third.start_seconds), (0.0, 1.4))
+        self.assertAlmostEqual(first.end_seconds, 0.5, delta=0.03)  # 1 s at the default 2x cap
+        self.assertAlmostEqual(second.start_seconds, first.end_seconds, delta=0.0011)
+        self.assertGreaterEqual(second.start_seconds, first.end_seconds)
         self.assertTrue(output.exists())
         self.assertFalse((self.directory / ".tts_segments").exists())
 

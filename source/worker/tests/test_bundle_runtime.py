@@ -477,6 +477,7 @@ class CredentialStoreTests(unittest.TestCase):
                 app.output_dir.get.return_value = "/exports"
                 app.azure_speech_region.get.return_value = "japaneast"
                 app.tts_max_tempo.get.return_value = "3.5"
+                app.smooth_timing.get.return_value = False
                 app.hide_api_keys_on_startup.get.return_value = True
                 with self.subTest(backend=backend, voice=voice), tempfile.TemporaryDirectory() as directory:
                     app.preferences_path = Path(directory) / "settings.json"
@@ -486,6 +487,7 @@ class CredentialStoreTests(unittest.TestCase):
                     self.assertEqual(saved["tts_backend"], backend)
                     self.assertEqual(saved["voice"], voice)
                     self.assertEqual(saved["tts_max_tempo"], "3.5")
+                    self.assertEqual(saved["tts_timing_mode"], "no-overlap")
                     self.assertIn("女性" if voice in ("en_US-ljspeech-medium", "en-US-AriaNeural") else "男性", label)
 
     def test_tempo_dropdown_choices_and_restored_preference(self) -> None:
@@ -608,6 +610,7 @@ class CredentialStoreTests(unittest.TestCase):
         app.output_dir.get.return_value = "/exports"
         app.transcription_preset.get.return_value = "balanced"
         app.tts_max_tempo.get.return_value = "4.5"
+        app.smooth_timing.get.return_value = False
         app.glossary_terms.return_value = []
         with patch("standalone_app.messagebox.askyesno", return_value=False):
             StandaloneApp.add_job(app)
@@ -618,6 +621,7 @@ class CredentialStoreTests(unittest.TestCase):
         options = app.manager.register_job.call_args.args[2]
         self.assertEqual(options["tts_backend"], "azure")
         self.assertEqual(options["tts_max_tempo"], "4.5")
+        self.assertEqual(options["tts_timing_mode"], "no-overlap")
         self.assertEqual(options["azure_speech_region"], "japaneast")
         self.assertNotIn("AZURE_SPEECH_KEY", options)
 
@@ -633,11 +637,14 @@ class CredentialStoreTests(unittest.TestCase):
         app.output_dir.get.return_value = "/exports"
         app.transcription_preset.get.return_value = "balanced"
         app.tts_max_tempo.get.return_value = "2.0"
+        app.smooth_timing.get.return_value = True
         app.glossary_terms.return_value = []
         with patch("standalone_app.messagebox.askyesno") as confirmation:
             StandaloneApp.add_job(app)
         confirmation.assert_not_called()
         self.assertEqual(app.manager.register_job.call_args.args[2]["tts_backend"], "piper")
+        self.assertEqual(app.manager.register_job.call_args.args[2]["tts_timing_mode"], "smooth")
+        self.assertEqual(app.manager.register_job.call_args.args[2]["subs_sync_mode"], "tts-aligned")
 
 
 class BundleRuntimeTests(unittest.TestCase):

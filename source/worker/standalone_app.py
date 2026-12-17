@@ -157,6 +157,7 @@ class StandaloneApp:
         )
         self.translation_backend = tk.StringVar(value="gemini")
         self.tts_max_tempo = tk.StringVar(value=restored_tts_max_tempo(preferences.get("tts_max_tempo")))
+        self.smooth_timing = tk.BooleanVar(value=preferences.get("tts_timing_mode") != "no-overlap")
         saved_backend = preferences.get("tts_backend", "piper")
         if saved_backend not in ("piper", "azure"):
             saved_backend = "piper"
@@ -182,6 +183,7 @@ class StandaloneApp:
         self.voice_choice.trace_add("write", self._save_preferences)
         self.tts_choice.trace_add("write", self._change_tts_backend)
         self.tts_max_tempo.trace_add("write", self._save_preferences)
+        self.smooth_timing.trace_add("write", self._save_preferences)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._refresh()
         self.root.after_idle(self._show_startup_api_keys)
@@ -306,6 +308,9 @@ class StandaloneApp:
             settings, textvariable=self.tts_max_tempo, values=TTS_TEMPO_OPTIONS,
             state="readonly", width=8, style="App.TCombobox",
         ).grid(row=1, column=5, sticky="ew", padx=4, pady=(8, 0))
+        ttk.Checkbutton(
+            settings, text="複数の字幕で読み上げ速度を滑らかに調整（推奨）", variable=self.smooth_timing,
+        ).grid(row=2, column=0, columnspan=6, sticky="w", pady=(8, 0))
         actions = ttk.Frame(container, style="App.TFrame")
         actions.grid(row=6, column=0, columnspan=3, sticky="ew", pady=4)
         buttons = (
@@ -464,6 +469,8 @@ class StandaloneApp:
                 "translation_backend": self.translation_backend.get(),
                 "tts_backend": tts_backend,
                 "tts_max_tempo": tempo,
+                "tts_timing_mode": "smooth" if self.smooth_timing.get() else "no-overlap",
+                "subs_sync_mode": "tts-aligned",
                 "voice": self.selected_voice(),
                 "azure_speech_region": self.azure_speech_region.get(),
                 "transcription_preset": self.transcription_preset.get(),
@@ -891,6 +898,7 @@ class StandaloneApp:
                 "output_directory": self.output_dir.get(),
                 "tts_backend": self.selected_tts_backend(),
                 "tts_max_tempo": self.tts_max_tempo.get(),
+                "tts_timing_mode": "smooth" if self.smooth_timing.get() else "no-overlap",
                 "voice": self.selected_voice(),
                 "azure_speech_region": self.azure_speech_region.get(),
                 "hide_api_keys_on_startup": "true" if self.hide_api_keys_on_startup.get() else "false",

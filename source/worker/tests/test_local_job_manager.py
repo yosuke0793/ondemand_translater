@@ -159,6 +159,8 @@ class LocalJobManagerTests(unittest.TestCase):
                 options = {} if value is None else {"tts_max_tempo": value}
                 command = manager._default_command({"options": options}, Path(temporary_dir))
                 self.assertEqual(command[command.index("--tts-max-tempo") + 1], value or "2.0")
+                self.assertEqual(command[command.index("--tts-timing-mode") + 1], "smooth")
+                self.assertEqual(command[command.index("--subs-sync-mode") + 1], "tts-aligned")
             for backend, voice in (("piper", "en_US-ljspeech-medium"), ("azure", "en-US-AriaNeural")):
                 command = manager._default_command({"options": {"tts_backend": backend}}, Path(temporary_dir))
                 self.assertEqual(command[command.index("--tts-backend") + 1], backend)

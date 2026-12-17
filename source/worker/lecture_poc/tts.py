@@ -18,6 +18,8 @@ PIPER_VOICES = (PIPER_DEFAULT_VOICE, "en_US-john-medium")
 AZURE_DEFAULT_VOICE = "en-US-AriaNeural"
 TTS_MAX_TEMPO_CHOICES = tuple(value / 2 for value in range(2, 11))
 DEFAULT_TTS_MAX_TEMPO = 2.0
+TTS_TIMING_MODES = ("smooth", "no-overlap", "strict")
+DEFAULT_TTS_TIMING_MODE = "smooth"
 
 
 class TTSError(RuntimeError):

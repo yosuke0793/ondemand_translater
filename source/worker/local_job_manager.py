@@ -18,7 +18,7 @@ from typing import Callable
 
 from app_runtime import is_bundled, worker_command, worker_environment
 from lecture_poc.security import redact_secrets
-from lecture_poc.tts import DEFAULT_TTS_MAX_TEMPO
+from lecture_poc.tts import DEFAULT_TTS_MAX_TEMPO, DEFAULT_TTS_TIMING_MODE
 
 TERMINAL_STATES = {"done", "error", "cancelled"}
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".m4v", ".avi", ".webm", ".mpeg", ".mpg"}
@@ -175,7 +175,7 @@ class LocalJobManager:
             "--tts-max-tempo",
             str(options.get("tts_max_tempo", DEFAULT_TTS_MAX_TEMPO)),
             "--tts-timing-mode",
-            str(options.get("tts_timing_mode", "no-overlap")),
+            str(options.get("tts_timing_mode", DEFAULT_TTS_TIMING_MODE)),
             "--subs-sync-mode",
             str(options.get("subs_sync_mode", "tts-aligned")),
             "--translation-backend",

@@ -9,7 +9,10 @@ from pathlib import Path
 from .gemini import DEFAULT_GEMINI_MODEL
 from .pipeline import PipelineConfig, PipelineStepError, run_pipeline
 from .security import redact_secrets
-from .tts import DEFAULT_TTS_MAX_TEMPO, TTS_MAX_TEMPO_CHOICES, TTSError, validate_tts_settings
+from .tts import (
+    DEFAULT_TTS_MAX_TEMPO, DEFAULT_TTS_TIMING_MODE, TTS_MAX_TEMPO_CHOICES, TTS_TIMING_MODES,
+    TTSError, validate_tts_settings,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,9 +52,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tts-timing-mode",
-        choices=("strict", "no-overlap"),
-        default="no-overlap",
-        help="音声配置モード。no-overlap は速度上限まで圧縮し、収まらない分は後続をシフト",
+        choices=TTS_TIMING_MODES,
+        default=DEFAULT_TTS_TIMING_MODE,
+        help="音声配置。smooth（既定）は複数字幕で速度を調整、no-overlap は字幕ごと、strict は開始固定",
     )
     parser.add_argument(
         "--tts-max-tempo",
@@ -70,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--subs-sync-mode",
         choices=("original", "tts-aligned"),
         default="tts-aligned",
-        help="動画表示に使う英語字幕の時刻モード。tts-aligned は no-overlap 時に音声配置へ同期",
+        help="動画表示に使う英語字幕の時刻モード。smooth では常に tts-aligned（音声同期）",
     )
     parser.add_argument(
         "--tts-volume",
