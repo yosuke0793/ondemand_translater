@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 from lecture_poc import pipeline, tts
 from lecture_poc.__main__ import build_parser, ensure_python_dependencies, main
-from lecture_poc.srt_utils import extract_srt_entries
+from lecture_poc.srt_utils import extract_srt_entries, extract_text_lines_for_tts
 from lecture_poc.tts_timing import plan_narration
 
 
@@ -665,6 +665,62 @@ class TimingTests(unittest.TestCase):
 
 
 class PipelineTimingTests(ScratchTest):
+    def test_reused_display_srt_speaks_only_short_text_and_preserves_originals(self) -> None:
+        source = self.directory / "en.srt"
+        text = (
+            "1\n00:00:00,000 --> 00:00:01,000\nUse it.\n(Use the formula (x + y) here.)\n\n"
+            "2\n00:00:01,000 --> 00:00:02,000\nUse it.\n（Use the other method here.）\n\n"
+            "3\n00:00:02,000 --> 00:00:03,000\nCompute (x + y).\nThen divide by two.\n\n"
+            "4\n00:00:03,000 --> 00:00:04,000\n(For example.)\n"
+        )
+        source.write_text(text, encoding="utf-8")
+        expected = ["Use it.", "Use it.", "Compute (x + y). Then divide by two.", "(For example.)"]
+        self.assertEqual(extract_text_lines_for_tts(text), expected)
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "en.mp3", "aligned.srt"))
+        for mode in ("smooth", "no-overlap", "strict"):
+            spoken = []
+            def synthesize(value, path, text_file):
+                spoken.append(value)
+                self.assertEqual(text_file.read_text(encoding="utf-8").strip(), value)
+                path.touch()
+            def mix(paths, target, duration, **kwargs):
+                target.touch()
+            with self.subTest(mode=mode), patch.object(pipeline, "sleep"), \
+                    patch.object(pipeline, "get_media_duration_seconds", side_effect=lambda p: 4.0 if p == video else 1.0), \
+                    patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix):
+                pipeline.generate_tts_mp3_from_segments(
+                    source, video, output, 1, mode, "tts-aligned", aligned, synthesize,
+                )
+                self.assertEqual(spoken, list(dict.fromkeys(expected)))
+                if mode != "strict":
+                    self.assertEqual(aligned.read_text(encoding="utf-8"), text)
+
+    def test_shortening_reused_caption_does_not_nest_or_speak_the_display_note(self) -> None:
+        source = self.directory / "en.srt"
+        source.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nUse this method.\n(Use this calculation method.)\n",
+            encoding="utf-8",
+        )
+        japanese = self.directory / "jp.srt"
+        japanese.write_text("1\n00:00:00,000 --> 00:00:01,000\nこの方法です。\n", encoding="utf-8")
+        video, output, aligned = (self.directory / name for name in ("input.mp4", "en.mp3", "aligned.srt"))
+        spoken, lengths = [], {video: 1.0}
+        def synthesize(value, path, text_file):
+            spoken.append(value)
+            lengths[path] = 0.8 if value == "Use it." else 2.0
+        def mix(paths, target, duration, **kwargs):
+            target.touch()
+        shortener = Mock(return_value="Use it.")
+        with patch.object(pipeline, "get_media_duration_seconds", side_effect=lengths.__getitem__), \
+                patch.object(pipeline, "_run_tts_mix_layer", side_effect=mix):
+            pipeline.generate_tts_mp3_from_segments(
+                source, video, output, 1, "smooth", "tts-aligned", aligned, synthesize,
+                jp_reference_srt=japanese, shorten_narration=shortener, tts_max_tempo=1.0,
+            )
+        shortener.assert_called_once_with("この方法です。", "Use this method.", 1)
+        self.assertEqual(spoken, ["Use this method.", "Use it."])
+        self.assertIn("\nUse it.\n(Use this calculation method.)\n", aligned.read_text(encoding="utf-8"))
+
     def test_smooth_small_overrun_keeps_speech_and_recovers_even_at_one_x(self) -> None:
         source = self.directory / "en.srt"
         source.write_text(
@@ -936,7 +992,7 @@ class PipelineTimingTests(ScratchTest):
             self.assertFalse(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
             self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(5.0), video, False))
             old_metadata = metadata_for(2.0)
-            old_metadata["tts_pipeline_version"] = "7"
+            old_metadata["tts_pipeline_version"] = "8"
             pipeline.write_en_mp3_metadata(metadata, old_metadata)
             self.assertTrue(pipeline.should_regenerate_en_mp3(audio, metadata, metadata_for(2.0), video, False))
 

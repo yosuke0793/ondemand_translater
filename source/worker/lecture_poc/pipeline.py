@@ -467,7 +467,7 @@ def build_en_mp3_metadata(
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
     input_stat = input_video.stat()
     return {
-        "tts_pipeline_version": "8",
+        "tts_pipeline_version": "9",
         "shortening_backend": translation_backend,
         "shortening_model": gemini_model if shortening_enabled else "",
         "shortening_enabled": str(shortening_enabled),
@@ -620,7 +620,7 @@ def _smooth_narration(
                 sources[i], fitted[i] = result
                 measured[i] = fitted[i].duration
                 shortened.add(i)
-                display_texts[i] = f"{candidate}\n({entry.text})"
+                display_texts[i] = entry.shortened_display(candidate)
                 available = plan.available_seconds(measured)
 
     if shortened:
@@ -693,7 +693,7 @@ def generate_tts_mp3_from_segments(
     validate_max_tempo(tts_max_tempo)
     gain = volume_gain(tts_volume)
     ensure_display_output = shorten_narration is not None
-    raw_entries = extract_srt_entries(en_srt.read_text(encoding="utf-8"))
+    raw_entries = extract_srt_entries(en_srt.read_text(encoding="utf-8"), for_tts=True)
     entries = [entry for entry in raw_entries if entry.text.strip()]
     video_duration = get_media_duration_seconds(input_video)
     start_times_ms = build_tts_start_times(entries, tts_timing_mode)
@@ -887,7 +887,7 @@ def generate_tts_mp3_from_segments(
                         if result is not None:
                             _, clip = result
                             fitted_path, fitted_duration, tempo = clip.path, clip.duration, clip.tempo
-                            display_texts[index] = f"{candidate}\n({entry.text})"
+                            display_texts[index] = entry.shortened_display(candidate)
                 segment_paths[index] = fitted_path
                 segment_durations[index] = fitted_duration
                 tempos[index] = tempo
