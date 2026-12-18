@@ -395,6 +395,16 @@ SOURCE_SRT = (
 
 
 class TimingTests(unittest.TestCase):
+    def test_short_successive_subtitles_limit_adjacent_tempo_changes(self) -> None:
+        starts = [28000, 28130, 28260]
+        ends = [28100, 28230, 28360]
+        plan = plan_narration(starts, ends, [1.16, 1.47, 1.16], 29000, 1.5)
+        for previous, current, interval_ms in zip(
+            plan.tempos, plan.tempos[1:], [starts[i] - starts[i - 1] for i in range(1, len(starts))],
+        ):
+            allowed = 0.05 * interval_ms / 1000
+            self.assertLessEqual(abs(current - previous), allowed + 1e-9)
+
     def test_shared_time_and_ramps_reduce_peaks_without_accumulating_delay(self) -> None:
         starts = list(range(0, 40000, 4000))
         raw = [3.2, 3.2, 5.2, 3.2, 8.0, 3.2, 3.2, 3.2, 3.2, 6.0]

@@ -467,7 +467,7 @@ def build_en_mp3_metadata(
     jp_srt_text = jp_reference_srt.read_text(encoding="utf-8")
     input_stat = input_video.stat()
     return {
-        "tts_pipeline_version": "9",
+        "tts_pipeline_version": "10",
         "shortening_backend": translation_backend,
         "shortening_model": gemini_model if shortening_enabled else "",
         "shortening_enabled": str(shortening_enabled),
@@ -583,7 +583,7 @@ def _smooth_narration(
         target = segment_dir / f"segment_fitted_{i + 1:05d}.wav"
         duration, tempo = fit_tts_segment(
             source.path, target, source.duration, timing.slots_ms[i] / 1000, entries[i].index,
-            max_tempo, minimum_tempo=timing.tempos[i],
+            max_tempo, minimum_tempo=timing.tempos[i], maximum_tempo=timing.tempos[i],
         )
         return _SpeechClip(target, duration, tempo)
 
@@ -1438,9 +1438,12 @@ def build_tts_time_slots(
 
 def fit_tts_segment(
     source: Path, target: Path, duration: float, available: float, subtitle_index: int,
-    max_tempo: float = DEFAULT_TTS_MAX_TEMPO, *, minimum_tempo: float = 1.0,
+    max_tempo: float = DEFAULT_TTS_MAX_TEMPO, *,
+    minimum_tempo: float = 1.0, maximum_tempo: float | None = None,
 ) -> tuple[float, float]:
     validate_max_tempo(max_tempo)
+    effective_max_tempo = max_tempo if maximum_tempo is None else min(max_tempo, maximum_tempo)
+    effective_max_tempo = max(1.0, effective_max_tempo)
     if not math.isfinite(available) or available <= 0:
         raise PipelineStepError(
             "generate_en_mp3", f"字幕 #{subtitle_index}: 音声の時間枠が不正です: {available}"
@@ -1458,7 +1461,7 @@ def fit_tts_segment(
             f"required_tempo={required_tempo:.6f}, tempo=1.000000"
         )
         return duration, 1.0
-    tempo = min(max(required_tempo, minimum_tempo), max_tempo)
+    tempo = min(max(required_tempo, minimum_tempo), effective_max_tempo)
     minimum_step = 0.001
     while True:
         try:
@@ -1483,7 +1486,7 @@ def fit_tts_segment(
                 f"duration={duration:.6f}s -> {fitted_duration:.6f}s, slot={available:.6f}s"
             )
             return fitted_duration, tempo
-        if tempo >= max_tempo:
+        if tempo >= effective_max_tempo:
             log_pipeline(
                 f"INFO  tts_shift_required subtitle={subtitle_index}, "
                 f"duration={fitted_duration:.6f}s, slot={available:.6f}s, "
@@ -1491,7 +1494,7 @@ def fit_tts_segment(
             )
             return fitted_duration, tempo
         # atempo alignment can plateau or regress; grow the step until a fit or the cap is tested.
-        tempo = min(max_tempo, max(tempo * fitted_duration / available, tempo + minimum_step))
+        tempo = min(effective_max_tempo, max(tempo * fitted_duration / available, tempo + minimum_step))
         minimum_step *= 2
 
 

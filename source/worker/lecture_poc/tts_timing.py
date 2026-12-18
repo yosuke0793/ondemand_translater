@@ -10,6 +10,7 @@ MAX_LEAD_MS = 500
 MAX_LAG_MS = 1500
 PAUSE_MS = 2000
 TEMPO_CHANGE_PER_SECOND = 0.05
+SHORT_TEMPO_INTERVAL_MS = 500
 
 
 def _ceil_ms(duration: float) -> int:
@@ -112,9 +113,15 @@ def plan_narration(
     for i in range(1, len(tempos)):
         if not anchors[i]:
             delta = TEMPO_CHANGE_PER_SECOND * (starts_ms[i] - starts_ms[i - 1]) / 1000
-            tempos[i] = max(tempos[i], tempos[i - 1] - delta)
+            if starts_ms[i] - starts_ms[i - 1] < SHORT_TEMPO_INTERVAL_MS:
+                tempos[i] = min(max(tempos[i], tempos[i - 1] - delta), tempos[i - 1] + delta)
+            else:
+                tempos[i] = max(tempos[i], tempos[i - 1] - delta)
     for i in reversed(range(1, len(tempos))):
         if not anchors[i]:
             delta = TEMPO_CHANGE_PER_SECOND * (starts_ms[i] - starts_ms[i - 1]) / 1000
-            tempos[i - 1] = max(tempos[i - 1], tempos[i] - delta)
+            if starts_ms[i] - starts_ms[i - 1] < SHORT_TEMPO_INTERVAL_MS:
+                tempos[i - 1] = min(max(tempos[i - 1], tempos[i] - delta), tempos[i] + delta)
+            else:
+                tempos[i - 1] = max(tempos[i - 1], tempos[i] - delta)
     return NarrationPlan(earliest, deadlines, slots, tempos)
